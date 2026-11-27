@@ -1249,6 +1249,50 @@ enum ExprPathKind {
     Unknown,
 }
 
+/// Whether `name` is a primitive type with associated constants such as `MAX`
+fn is_primitive_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "usize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "isize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "char"
+            | "f32"
+            | "f64"
+    )
+}
+
+/// Whether `ident` names an associated constant, such as `MAX` (all capital letters)
+fn is_constant_name(ident: &Ident) -> bool {
+    ident.to_string().chars().all(|c| c.is_uppercase())
+}
+
+/// Whether `expr_path` is a constant of a primitive type written with a qualified path,
+/// e.g. `<u8>::MAX`, as vstd's integer specifications write it
+fn is_qualified_primitive_constant(expr_path: &ExprPath) -> bool {
+    let Some(qself) = &expr_path.qself else {
+        return false;
+    };
+    let Type::Path(ty) = qself.ty.as_ref() else {
+        return false;
+    };
+    qself.position == 0
+        && ty.qself.is_none()
+        && ty.path.get_ident().is_some_and(|id| is_primitive_type_name(&id.to_string()))
+        && expr_path.path.segments.len() == 1
+        && expr_path.path.segments[0].arguments.is_none()
+        && is_constant_name(&expr_path.path.segments[0].ident)
+}
+
 /// Infers the kind of path based on context and the form of the path.
 /// TODO: a bit ad-hoc
 fn infer_expr_path_kind(ctx: &LocalCtx, path: &Path) -> ExprPathKind {
@@ -1269,27 +1313,11 @@ fn infer_expr_path_kind(ctx: &LocalCtx, path: &Path) -> ExprPathKind {
     }
 
     // e.g. usize::MAX, usize::MIN, ...
-    if path.segments.len() == 2 {
-        // Check if the last segment is all capital letters
-        let all_capitals = path
-            .segments
-            .last()
-            .as_ref()
-            .unwrap()
-            .ident
-            .to_string()
-            .chars()
-            .all(|c| c.is_uppercase());
-
-        let first_seg = path.segments[0].ident.to_string();
-
-        if all_capitals {
-            match first_seg.as_str() {
-                "usize" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize" | "i8" | "i16"
-                | "i32" | "i64" | "i128" | "char" | "f32" | "f64" => return ExprPathKind::Constant,
-                _ => {}
-            }
-        }
+    if path.segments.len() == 2
+        && is_constant_name(&path.segments[1].ident)
+        && is_primitive_type_name(&path.segments[0].ident.to_string())
+    {
+        return ExprPathKind::Constant;
     }
 
     if path.segments.len() == 1 {
@@ -2394,6 +2422,17 @@ fn compile_expr(
         // we need to convert it into ref type;
         // otherwise if it is a parameter,
         // we can directly use it
+        // A constant such as `<u8>::MAX`, which has the borrowed type, as `u8::MAX`
+        Expr::Path(expr_path) if is_qualified_primitive_constant(expr_path) => match mode {
+            VarMode::Ref => quote! { #expr_path },
+            VarMode::Owned => quote! { #expr_path.get_owned() },
+        },
+
+        // `compile_expr_path` only looks at the path, so it would drop the `<T>` of `<T>::x`
+        Expr::Path(ExprPath { qself: Some(_), .. }) => {
+            return Err(Error::new_spanned(expr, "unsupported qualified path"));
+        }
+
         Expr::Path(expr_path) => {
             let (new_path, kind) = compile_expr_path(ctx, &expr_path.path, None)?;
 
