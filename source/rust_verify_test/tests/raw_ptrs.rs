@@ -2580,9 +2580,9 @@ test_verify_one_file! {
     } => Err(err) => assert_handover_at(err, &["vstd::thread::spawn(move"])
 }
 
-// A static whose type holds a vstd cell or atomic counts as holding a raw pointer and is rejected
-// (a known false rejection: the example `statics`). Accepting one that no code that Verus does
-// not verify names is not enough: a verified function can return a reference to it to such code.
+// A static whose type holds a vstd cell or atomic is accepted when no code that Verus does not
+// verify can reach it and verified code lets no reference to it escape (the example `statics`).
+// A verified function that returns a reference to it hands the cell to such code.
 test_verify_one_file! {
     #[test] raw_ptr_handover_static_cell_rejected verus_code! {
         use vstd::prelude::*;
@@ -2595,7 +2595,7 @@ test_verify_one_file! {
             Holder { c }
         }
         fn user() -> &'static Holder { &S }
-    } => Err(err) => assert_vir_error_msg(err, "Verus does not support a static of type `Holder` in verified code")
+    } => Err(err) => assert_vir_error_msg(err, "a reference to the static is returned or stored in another value")
 }
 
 test_verify_one_file! {
@@ -2609,7 +2609,8 @@ test_verify_one_file! {
             let (a, Tracked(pa)) = PAtomicU32::new(0);
             HolderA { a }
         }
-    } => Err(err) => assert_vir_error_msg(err, "Verus does not support a static of type `HolderA` in verified code")
+        fn user() -> Option<&'static HolderA> { Some(&A) }
+    } => Err(err) => assert_vir_error_msg(err, "a reference to the static is put in a struct, tuple, array or closure")
 }
 
 test_verify_one_file! {
@@ -3075,6 +3076,921 @@ test_verify_one_file! {
             g(Tracked(f), p); // FAILS
         }
     } => Err(err) => assert_handover_at(err, &["g(Tracked(f), p)"])
+}
+
+// Statics that hold a vstd cell or atomic: accepted when no code that Verus does not verify can
+// reach them and verified code lets no reference to them escape
+test_verify_one_file! {
+    // accepted: unnamed by unverified code; the receiver of a call whose result holds no cell
+    #[test] raw_ptr_static_atomic_call_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() -> u8 { let r = &A; let _x = A.n(); r.n() }
+        fn g() { let _a = &A; }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // also `pub(crate)`: other crates cannot name it
+    #[test] raw_ptr_static_atomic_pub_crate_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        pub(crate) exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // a verified closure that uses it (the closure's own body is checked)
+    #[test] raw_ptr_static_atomic_closure_use_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() -> u8 { let c = || A.n(); c() }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_named_by_external_body_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external_body]
+        fn peek() -> u8 { let _a = &A; 0 }
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_named_by_external_closure_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external]
+        fn peek() -> u8 { let c = || { let _a = &A; 0 }; c() }
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_named_by_external_spec_fn_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external] #[verifier::spec]
+        fn peek() { let _r: &S = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_named_by_const_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external]
+        const C: &S = &A;
+    } => Err(err) => assert_any_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_named_by_other_static_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        exec static B: &S ensures true { &A }
+    } => Err(err) => assert_any_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_link_name_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external_body]
+        fn later() {
+            unsafe {
+                extern "C" { #[link_name = "SOME_MANGLED_SYMBOL"] static MANGLED: u8; }
+                let _ = core::ptr::addr_of!(MANGLED);
+            }
+        }
+    } => Err(err) => assert_vir_error_msg(err, "the crate declares an `extern` static")
+}
+
+test_verify_one_file! {
+    // an array length is a constant context
+    #[test] raw_ptr_static_atomic_array_length_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn get() -> [u8; { let _ = &A; 1 }] { [0] }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_any_vir_error_msg(err, "so does a constant context")
+}
+
+// a foreign function whose name is a mangled Rust symbol can be the static's symbol
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_extern_fn_mangled_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external_body]
+        fn later() {
+            unsafe {
+                extern "C" { fn _RNvCs8HIUMB3Ow4z_4test1A(); }
+                let _ = _RNvCs8HIUMB3Ow4z_4test1A as usize;
+            }
+        }
+    } => Err(err) => assert_any_vir_error_msg(err, "declares the foreign function")
+}
+
+test_verify_one_file! {
+    // a foreign function with another name is no hazard
+    #[test] raw_ptr_static_atomic_extern_fn_other_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external_body]
+        fn later() {
+            unsafe {
+                extern "C" { fn abs(x: i32) -> i32; }
+                let _ = abs(1);
+            }
+        }
+    } => Ok(())
+}
+
+// a function that returns `impl Trait` and names the static: no rustc cycle
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_impl_trait_return_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn it() -> impl Sized { A.n() }
+        fn g() { let _x = it(); }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // an opaque result that hands out the reference is rejected by the rule
+    #[test] raw_ptr_static_atomic_impl_trait_deref_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn it() -> impl core::ops::Deref<Target = S> { &A }
+    } => Err(err) => assert_any_vir_error_msg(err, "a reference to the static is returned")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_asm_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external_body]
+        fn later() { unsafe { core::arch::asm!("nop"); } }
+    } => Err(err) => assert_vir_error_msg(err, "the crate has inline assembly")
+}
+
+test_verify_one_file! {
+    // `#[used]` and `#[link_section]`: reachable by the linker's `__start_` symbol (needs the
+    // opt-out of Verus's own check of the attribute)
+    #[test] raw_ptr_static_atomic_link_section_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        #[verifier::assume_unsupported_attributes] #[used] #[unsafe(link_section = "cnts")]
+        exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "it has a symbol or section that other code may link to")
+}
+
+test_verify_one_file! {
+    // exported: other crates may name it
+    #[test] raw_ptr_static_atomic_pub_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        pub exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "it is exported (`pub`")
+}
+
+test_verify_one_file! {
+    // a static that holds a raw pointer (here also in the atomic's `T`)
+    #[test] raw_ptr_static_atomic_ptr_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        exec static A: PAtomicPtr<u8>
+            ensures true
+        {
+            PAtomicPtr::new(core::ptr::null_mut()).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "a static of type `vstd::atomic::PAtomicPtr<u8>` in verified code")
+}
+
+test_verify_one_file! {
+    // a static that holds a `dyn` value: code that reads it can cast it back to the hidden type
+    #[test] raw_ptr_static_dyn_rejected verus_code! {
+        use vstd::prelude::*;
+        pub trait Tr { fn m(&self) -> u8; }
+        struct H;
+        impl Tr for H { fn m(&self) -> u8 { 0 } }
+        exec static D: &'static (dyn Tr + Sync) = &H;
+        fn f() -> u8 { D.m() } // FAILS
+    } => Err(err) => assert_vir_error_msg(err, "a static of type `&'static (dyn Tr + std::marker::Sync + 'static)` in verified code")
+}
+
+// a verified function lets a reference to the static escape
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_returned_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get() -> &'static S { &A }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_returned_field_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get() -> &'static PAtomicU8 { &A.a }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_in_struct_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        struct W { r: &'static S }
+        fn get_w() -> W { W { r: &A } }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_in_option_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get_o() -> Option<&'static S> { Some(&A) }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_in_tuple_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get_t() -> (u8, &'static S) { (1, &A) }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_by_trait_impl_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        trait Tr { fn get(&self) -> &'static S; }
+        struct U;
+        impl Tr for U { fn get(&self) -> &'static S { &A } }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_through_local_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get() -> &'static S { let r = &A; let q = r; q }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_closure_returns_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get() -> (f: impl Fn() -> &'static S) ensures f.requires(()) { || &A }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_closure_captures_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn get() { let r = &A; let c = move || r.n(); let _ = c(); }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_method_returns_cell_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn f() { let _c = A.cell(); }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_escape_callee_stores_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } fn cell(&self) -> &PAtomicU8 { &self.a } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        fn stash(s: &'static S, slot: &mut Option<&'static S>) { *slot = Some(s); }
+        fn f() { let mut o: Option<&'static S> = None; stash(&A, &mut o); }
+    } => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_crates! {
+    // a library returns a reference to its private static to another crate
+    #[test] raw_ptr_static_atomic_returned_cross_crate_rejected [
+        "a" => verus_code! {
+            use vstd::prelude::*;
+            use vstd::atomic::*;
+            pub struct S { pub a: PAtomicU8 }
+            exec static A: S
+                ensures true
+            {
+                S { a: PAtomicU8::new(0).0 }
+            }
+            pub fn get() -> &'static S { &A }
+        },
+    ] => Err(err) => assert_vir_error_msg(err, "this use of a static that holds a vstd cell or atomic in verified code")
+}
+
+test_verify_crates! {
+    // the static of another crate has to be `pub`, which its own crate rejects
+    #[test] raw_ptr_static_atomic_of_other_crate_rejected [
+        "a" => verus_code! {
+            use vstd::prelude::*;
+            use vstd::atomic::*;
+            pub exec static A: PAtomicU8
+                ensures true
+            {
+                PAtomicU8::new(0).0
+            }
+        },
+        "b" => verus_code! {
+            use vstd::prelude::*;
+            fn f() { let _a = &a::A; }
+        },
+    ] => Err(err) => assert_vir_error_msg(err, "it is exported (`pub`")
+}
+
+test_verify_one_file! {
+    // `atomic_with_ghost!` on a field of the static (`let atomic = &(&A.a)`: a reference to a
+    // reference to it), and a copy of a field whose type holds no reference or cell
+    #[test] raw_ptr_static_atomic_ghost_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic_ghost::*;
+        struct_with_invariants!{
+            pub struct Cnt {
+                pub a: AtomicU8<_, (), _>,
+                pub p: (u8, u16),
+            }
+            spec fn wf(&self) -> bool {
+                invariant on a with () is (v: u8, g: ()) { v == 5 }
+            }
+        }
+        exec static CNT: Cnt
+            ensures CNT.wf(),
+        {
+            Cnt { a: AtomicU8::new(Ghost(()), 5, Tracked(())), p: (1, 2) }
+        }
+        fn get() -> (r: u8)
+            ensures r == 5,
+        {
+            let q = CNT.p;
+            atomic_with_ghost!(&CNT.a => load(); ghost g => { })
+        }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // `addr::<S>(&A)` makes an integer from the reference in verified generic code
+    #[test] raw_ptr_static_atomic_generic_addr_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn addr<T>(t: &T) -> usize { 0 }
+        fn g() -> usize { addr(&A) }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // a reference to a cell field of the static, passed to a generic function
+    #[test] raw_ptr_static_atomic_generic_addr_field_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn addr<T>(t: &T) -> usize { 0 }
+        fn g() -> usize { addr(&A.a) }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // the reference goes through two generic calls
+    #[test] raw_ptr_static_atomic_generic_addr_two_calls_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn addr<T>(t: &T) -> usize { 0 }
+        fn addr2<U>(u: &U) -> usize { addr(u) }
+        fn g() -> usize { addr2(&A) }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // a blanket impl's method (the type argument is `Self`)
+    #[test] raw_ptr_static_atomic_generic_addr_trait_method_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        trait Ad { fn ad(&self) -> usize; }
+        impl<T> Ad for T { fn ad(&self) -> usize { 0 } }
+        fn g() -> usize { A.ad() }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // a generic method of a non-generic type
+    #[test] raw_ptr_static_atomic_generic_addr_method_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        struct W;
+        impl W { fn addr<T>(&self, t: &T) -> usize { 0 } }
+        fn g() -> usize { W.addr(&A) }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // the caller is generic too
+    #[test] raw_ptr_static_atomic_generic_caller_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn addr<T>(t: &T) -> usize { 0 }
+        fn gen<T>(t: &T) -> usize { addr(t) }
+        fn g() -> usize { gen(&A) }
+    } => Err(err) => assert_any_vir_error_msg(err, "has the type argument")
+}
+
+test_verify_one_file! {
+    // control: a generic callee whose type arguments hold no cell (the reference is to a plain field, or the static is reached through a non-cell generic type)
+    #[test] raw_ptr_static_atomic_generic_plain_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        struct Lz<X> { x: X }
+        impl<X> Lz<X> { fn get(&self) -> &X { &self.x } fn n(&self) -> u8 { 3 } }
+        fn id<T: Copy>(t: &T) -> T { *t }
+        fn bad() -> u8 { let a = &A; id(&a.p) }
+        fn h(l: &Lz<u8>) -> u8 { *l.get() }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // a static with a fixed symbol name can be named by any other code
+    #[test] raw_ptr_static_atomic_no_mangle_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        #[verifier::assume_unsupported_attributes] #[unsafe(no_mangle)]
+        exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "it has a symbol or section that other code may link to")
+}
+
+test_verify_one_file! {
+    // a static with a fixed symbol name can be named by any other code
+    #[test] raw_ptr_static_atomic_export_name_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        #[verifier::assume_unsupported_attributes] #[unsafe(export_name = "cnt")]
+        exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "it has a symbol or section that other code may link to")
+}
+
+test_verify_one_file! {
+    // `#[used]` keeps the static in the object file even if nothing names it
+    #[test] raw_ptr_static_atomic_used_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        #[used]
+        exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+    } => Err(err) => assert_vir_error_msg(err, "it has a symbol or section that other code may link to")
+}
+
+test_verify_one_file! {
+    // global assembly can name the symbol of a private static
+    #[test] raw_ptr_static_atomic_global_asm_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        exec static A: PAtomicU8
+            ensures true
+        {
+            PAtomicU8::new(0).0
+        }
+        fn f() { let _a = &A; }
+        #[verifier::external]
+        mod asm { core::arch::global_asm!(".pushsection .cnts\n.popsection"); }
+    } => Err(err) => assert_vir_error_msg(err, "the crate has inline assembly")
+}
+
+test_verify_one_file! {
+    // accepted: a read of a scalar field, a generic accessor that returns a reference to a field
+    // that holds no cell (as `examples/statics.rs` does with `Lazy::get`)
+    #[test] raw_ptr_static_atomic_scalar_read_and_getter_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct W<T> { c: PAtomicU8, x: T }
+        impl<T> W<T> { fn get(&self) -> &T { &self.x } }
+        exec static B: W<u8>
+            ensures true
+        {
+            W { c: PAtomicU8::new(0).0, x: 5 }
+        }
+        fn f() -> u8 { B.x }
+        fn g() -> bool { B.x == 5 }
+        fn h() -> u8 { *B.get() }
+        fn k() -> &'static u8 { B.get() }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // a value that holds a reference is read out of the static: the copy is not followed
+    #[test] raw_ptr_static_atomic_escape_read_out_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, o: Option<&'static PAtomicU8> }
+        exec static B: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, o: None }
+        }
+        fn f() -> Option<&'static PAtomicU8> { B.o }
+    } => Err(err) => assert_vir_error_msg(err, "is read out of the static")
+}
+
+test_verify_one_file! {
+    // a closure call passes its arguments in a tuple
+    #[test] raw_ptr_static_atomic_escape_closure_call_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8, p: u8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0, p: 0 }
+        }
+        fn f() -> u8 { let c = |s: &S| -> u8 { s.p }; c(&A) }
+    } => Err(err) => assert_vir_error_msg(err, "put in a struct, tuple, array or closure")
+}
+
+test_verify_one_file! {
+    // `pub` in a private module that nothing re-exports: other crates cannot name it
+    #[test] raw_ptr_static_atomic_pub_in_private_module_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        mod m {
+            use vstd::prelude::*;
+            use vstd::atomic::*;
+            pub struct S { pub a: PAtomicU8, pub p: u8 }
+            impl S { pub fn n(&self) -> u8 { 3 } }
+            pub exec static A: S
+                ensures true
+            {
+                S { a: PAtomicU8::new(0).0, p: 0 }
+            }
+        }
+        fn f() -> u8 { m::A.n() }
+    } => Ok(())
+}
+
+test_verify_one_file! {
+    // the same in a `pub` module is exported
+    #[test] raw_ptr_static_atomic_pub_in_pub_module_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        pub mod m {
+            use vstd::prelude::*;
+            use vstd::atomic::*;
+            pub struct S { pub a: PAtomicU8, pub p: u8 }
+            impl S { pub fn n(&self) -> u8 { 3 } }
+            pub exec static A: S
+                ensures true
+            {
+                S { a: PAtomicU8::new(0).0, p: 0 }
+            }
+        }
+        fn f() -> u8 { m::A.n() }
+    } => Err(err) => assert_vir_error_msg(err, "it is exported (`pub`")
+}
+
+// a static that holds a cell is examined whether or not verified code names it: verified code can
+// reach it through the reference that another static holds
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_reached_through_static_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        exec static B: &'static S
+            ensures true
+        {
+            &A
+        }
+        fn f() -> u8 { B.n() }
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_reached_through_option_static_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        exec static B: Option<&'static S>
+            ensures true
+        {
+            Some(&A)
+        }
+        fn f() -> u8 { match B { Some(s) => s.n(), None => 0 } }
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    // an `external` static that holds a reference to it, and that verified code does not use
+    #[test] raw_ptr_static_atomic_named_by_external_static_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        impl S { fn n(&self) -> u8 { 3 } }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+        #[verifier::external]
+        static X: Option<&'static S> = Some(&A);
+    } => Err(err) => assert_vir_error_msg(err, "code of this crate that Verus does not verify names it")
+}
+
+test_verify_one_file! {
+    // a static that holds a cell and that verified code does not name is examined too
+    #[test] raw_ptr_static_atomic_unused_pub_rejected verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        pub struct S { pub a: PAtomicU8 }
+        pub exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+    } => Err(err) => assert_vir_error_msg(err, "it is exported (`pub`")
+}
+
+test_verify_one_file! {
+    #[test] raw_ptr_static_atomic_unused_private_ok verus_code! {
+        use vstd::prelude::*;
+        use vstd::atomic::*;
+        struct S { a: PAtomicU8 }
+        exec static A: S
+            ensures true
+        {
+            S { a: PAtomicU8::new(0).0 }
+        }
+    } => Ok(())
 }
 
 test_verify_one_file_with_options! {

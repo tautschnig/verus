@@ -70,7 +70,10 @@
 //!   and `&h as &dyn Tr<*mut u8>`), and that an opaque type (`-> impl Tr`) runs, where it is
 //!   defined; making a `dyn Any` or `dyn Error` value, which can be downcast back to its type,
 //!   of a type that holds a raw pointer;
-//! - statics whose type holds a raw pointer (verified code could store one in it).
+//! - statics whose type holds a raw pointer (verified code could store one in it). A static that
+//!   holds only vstd cells and atomics is accepted if no code that Verus does not verify can reach
+//!   it and verified code lets no reference to it escape (the rules are stated above the `impl`
+//!   block with `check_cell_static_uses`).
 //! - a verified `Drop` impl of a type that lends a place (`lends`, with each type parameter of the
 //!   impl counted as lending): its `&mut self` may be a value that trusted code owned and changed.
 //!
@@ -329,6 +332,15 @@ struct Cx<'a, 'tcx> {
     /// The futures on the path that `holds` is walking now (their number of one `async` body
     /// bounds the walk)
     holds_coroutines: std::cell::RefCell<Vec<Ty<'tcx>>>,
+    /// Whether `holds` counts an `external_body` type marked `#[verifier::holds_raw_ptr]` (vstd's
+    /// cells and atomics) as holding a raw pointer (off to ask whether a static holds a raw pointer
+    /// other than a cell or atomic: `PPtr`, which is not `external_body`, still counts)
+    markers_count: std::cell::Cell<bool>,
+    /// The statics whose type holds vstd cells or atomics and no other raw pointer, and whose
+    /// uses in verified code the MIR check examines (`check_cell_static_uses`)
+    cell_statics: HashSet<DefId>,
+    /// For each of them that verified code uses, the span of the first use
+    cell_static_uses: std::cell::RefCell<HashMap<DefId, Span>>,
 }
 
 /// The crate numbers of the standard library's crates (`core`, `alloc`, `std`) and of Verus's
@@ -1192,8 +1204,19 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                 // marker adds no trust, it only makes the check reject more)
                 #[allow(deprecated)]
                 let attrs = tcx.get_all_attrs(did);
-                if crate::attributes::get_verifier_attrs_no_check(attrs, None)
-                    .is_ok_and(|v| v.holds_raw_ptr)
+                if let Ok(v) = crate::attributes::get_verifier_attrs_no_check(attrs, None)
+                    && v.holds_raw_ptr
+                    // (a static that holds only vstd's cells and atomics is measured without
+                    // them, `static_holds_other`: the opaque `external_body` types that a
+                    // permission tracks, and the types that wrap one. An address with a type,
+                    // `PPtr`, still counts)
+                    && (self.markers_count.get()
+                        || !(v.external_body
+                            || adt.all_fields().any(|f| {
+                                f.ty(tcx, args).skip_norm_wip().walk().any(|a| {
+                                    a.as_type().is_some_and(|t| self.is_marked_type(t))
+                                })
+                            })))
                 {
                     return true;
                 }
@@ -3155,6 +3178,669 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
     }
 }
 
+/// The help text for a static that holds a vstd cell or atomic and that the check cannot accept
+const HELP_CELL_STATIC: &str = "a static that holds a vstd cell or atomic is accepted if no code that Verus does not verify can reach it (it is not `pub`, no unverified body of the crate names it, the crate has no `extern` static, `#[link_name]` or assembly) and verified code only calls methods on `&STATIC` whose result and other arguments hold no cell or raw pointer";
+
+/// What a scan of the crate for code that Verus does not verify finds (`Cx::unverified_scan`)
+struct UnverifiedScan {
+    /// the statics that bodies that Verus does not verify (and constant contexts) name
+    named: HashSet<DefId>,
+    /// why the crate's code may reach a static by its symbol, for any static
+    symbols: Option<&'static str>,
+    /// the names of the crate's foreign functions (those without `#[link_name]`)
+    foreign_fns: Vec<String>,
+}
+
+/// The statics that the paths of a body name, and whether it has inline assembly
+struct StaticNames<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    found: HashSet<DefId>,
+    asm: bool,
+}
+
+impl<'tcx> rustc_hir::intravisit::Visitor<'tcx> for StaticNames<'tcx> {
+    type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
+
+    fn maybe_tcx(&mut self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+
+    // (every path, also those of an `asm!` `sym` operand)
+    fn visit_path(&mut self, path: &rustc_hir::Path<'tcx>, _id: rustc_hir::HirId) {
+        if let rustc_hir::def::Res::Def(DefKind::Static { .. }, did) = path.res {
+            self.found.insert(did);
+        }
+        rustc_hir::intravisit::walk_path(self, path);
+    }
+
+    fn visit_expr(&mut self, e: &'tcx rustc_hir::Expr<'tcx>) {
+        if matches!(e.kind, rustc_hir::ExprKind::InlineAsm(..)) {
+            self.asm = true;
+        }
+        rustc_hir::intravisit::walk_expr(self, e);
+    }
+}
+
+/// The static that the constant `c` is the address of (`&'static T`), if it is one
+fn static_const_of<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c: &rustc_middle::mir::ConstOperand<'tcx>,
+) -> Option<DefId> {
+    use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
+    use rustc_middle::mir::{Const, ConstValue};
+    match c.const_ {
+        Const::Val(ConstValue::Scalar(Scalar::Ptr(ptr, _)), _) => {
+            match tcx.try_get_global_alloc(ptr.provenance.alloc_id()) {
+                Some(GlobalAlloc::Static(d)) => Some(d),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The constants of a MIR body, each with the static that it is the address of, if it is one
+struct PtrConsts<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    found: Vec<(Span, Option<DefId>, Ty<'tcx>)>,
+}
+
+impl<'tcx> rustc_middle::mir::visit::Visitor<'tcx> for PtrConsts<'tcx> {
+    fn visit_const_operand(
+        &mut self,
+        c: &rustc_middle::mir::ConstOperand<'tcx>,
+        _: rustc_middle::mir::Location,
+    ) {
+        self.found.push((c.span, static_const_of(self.tcx, c), c.const_.ty()));
+    }
+}
+
+/// Statics that hold a vstd cell or atomic (types marked `#[verifier::holds_raw_ptr]`) and no
+/// other raw pointer. Code that gets a reference to such a static can make a pointer from it and
+/// write through it (the contents are in an `UnsafeCell`), so the check accepts one only if
+/// no code that Verus does not verify can get the reference:
+///
+/// 1. the static belongs to the crate being compiled, is not exported (`pub`, by rustc's
+///    effective visibility) and has no symbol or section that other code could link to
+///    (`#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`);
+/// 2. no body of the crate that Verus does not verify (an `external` or `external_body`
+///    function, an `assume_specification` item, a `const` item, the initializer of another static,
+///    an array length, any closure in them) names it: the body could pass the reference to any
+///    code, or keep it in a value that is not of a reference type (a constant `Some(&STATIC)`);
+/// 3. the crate has no `extern` static, no item with `#[link_name]` and no inline or global
+///    assembly, and no `extern` function whose name is the static's symbol or looks like a
+///    mangled Rust symbol (`_R`, `_ZN`), since those can name a private static by its symbol;
+/// 4. in every verified body (a function or a closure in one), each use of the static (in MIR, a
+///    constant that is its address) is a reborrow, a copy of the reference into a local variable,
+///    an argument of a call of a function item whose result, other arguments and type arguments
+///    hold no vstd cell, atomic or raw pointer (and are no type that could, a type parameter, a
+///    projection, an opaque, `dyn` or closure type), or a read of plain data through it.
+///    Anything else (the reference returned, stored in a struct, tuple, `Option`, array or
+///    closure, cast, compared, made a raw pointer, passed to a function value, borrowed again) is
+///    rejected.
+///
+/// What stays an assumption: an address as an integer that verified code makes of a cell
+/// (`fn addr<T>(t: &T) -> usize` called with a reference to a cell that a verified function
+/// took as a parameter) is handed on like any integer made of a pointer, and the assumption about
+/// pointers made from integers covers writes through it. Conditions 1 to 3 run on the crate being
+/// compiled: objects added at link time and code compiled under a `cfg` that Verus does not see
+/// are code that Verus does not verify and are not examined.
+impl<'a, 'tcx> Cx<'a, 'tcx> {
+    /// Is `did` a function (also a `spec` or `proof` one, whose body does not run) whose body
+    /// Verus verifies? Whether Verus verifies the body decides, not the mode attribute.
+    fn body_verified(&self, did: DefId) -> bool {
+        self.info(did).is_some_and(|i| !i.external_body && !i.proxy && i.has_body)
+    }
+
+    /// Does a value of type `ty` hold, or may it hold, a vstd cell, atomic or raw pointer? A type
+    /// that this pass cannot inspect (a type parameter, a projection, an opaque, `dyn` or closure
+    /// type) counts as holding one: the check fails closed.
+    fn may_hold_cell(&self, ty: Ty<'tcx>) -> bool {
+        let ty = self.normalize(ty);
+        ty.walk().any(|a| {
+            a.as_type().is_some_and(|t| {
+                matches!(
+                    t.kind(),
+                    TyKind::Dynamic(..)
+                        | TyKind::Closure(..)
+                        | TyKind::CoroutineClosure(..)
+                        | TyKind::Coroutine(..)
+                        | TyKind::CoroutineWitness(..)
+                        | TyKind::Alias(..)
+                        | TyKind::Param(..)
+                        | TyKind::Infer(..)
+                        | TyKind::Placeholder(..)
+                        | TyKind::Bound(..)
+                        | TyKind::Error(..)
+                        | TyKind::Foreign(..)
+                )
+            })
+        }) || self.holds(ty, Unknown::Yes, &mut HashSet::new())
+    }
+
+    /// Is `t` a datatype marked `#[verifier::holds_raw_ptr]`?
+    fn is_marked_type(&self, t: Ty<'tcx>) -> bool {
+        let TyKind::Adt(adt, _) = t.kind() else { return false };
+        #[allow(deprecated)]
+        let attrs = self.tcx.get_all_attrs(adt.did());
+        crate::attributes::get_verifier_attrs_no_check(attrs, None).is_ok_and(|v| v.holds_raw_ptr)
+    }
+
+    /// Does the type of the static `d` hold a raw pointer (a vstd cell or atomic counts)?
+    fn static_holds(&self, d: DefId) -> bool {
+        let ty = self.tcx.type_of(d).instantiate_identity().skip_norm_wip();
+        self.holds(ty, Unknown::ExceptParams, &mut HashSet::new())
+    }
+
+    /// Does the type of the static `d` hold a raw pointer other than a vstd cell or atomic?
+    fn static_holds_other(&self, d: DefId) -> bool {
+        self.markers_count.set(false);
+        let r = self.static_holds(d);
+        self.markers_count.set(true);
+        r
+    }
+
+    /// The scan of the crate for what code that Verus does not verify names (computed once by
+    /// `check_handover`): the statics that the bodies that Verus does not verify and the constant
+    /// contexts name; the symbols that the crate declares or assembles
+    fn unverified_scan(&self) -> UnverifiedScan {
+        let tcx = self.tcx;
+        let mut named = HashSet::new();
+        let mut asm = false;
+        for owner in tcx.hir_body_owners() {
+            let did = owner.to_def_id();
+            // (a closure belongs to the body that it is in)
+            if tcx.typeck_root_def_id(did) != did {
+                continue;
+            }
+            let Some(body) = tcx.hir_maybe_body_owned_by(owner) else { continue };
+            let mut own = StaticNames { tcx, found: HashSet::new(), asm: false };
+            rustc_hir::intravisit::Visitor::visit_body(&mut own, body);
+            asm |= own.asm;
+            if matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
+                && self.body_verified(did)
+            {
+                continue;
+            }
+            // (a static's own initializer, with its `ensures` clause, names it: no code that
+            // reads it at run time)
+            if matches!(tcx.def_kind(did), DefKind::Static { .. }) {
+                own.found.remove(&did);
+            }
+            named.extend(own.found);
+        }
+        let items = tcx.hir_crate_items(());
+        let mut symbols = None;
+        let mut foreign_fns = vec![];
+        for id in items.foreign_items() {
+            let did = id.owner_id.def_id;
+            if matches!(tcx.def_kind(did), DefKind::Static { .. }) {
+                symbols = Some(
+                    "the crate declares an `extern` static, which may name the symbol of a static of this crate",
+                );
+            } else if tcx.codegen_fn_attrs(did).symbol_name.is_some() {
+                symbols = Some(
+                    "the crate has an item with `#[link_name]`, which may name the symbol of a static of this crate",
+                );
+            } else {
+                foreign_fns.push(tcx.item_name(did.to_def_id()).as_str().to_string());
+            }
+        }
+        for id in items.free_items() {
+            if matches!(tcx.hir_item(id).kind, rustc_hir::ItemKind::GlobalAsm { .. }) {
+                symbols = Some(
+                    "the crate has `global_asm!`, whose text may name the symbol of a static of this crate",
+                );
+            }
+        }
+        if asm {
+            symbols = Some(
+                "the crate has inline assembly, whose text may name the symbol of a static of this crate",
+            );
+        }
+        UnverifiedScan { named, symbols, foreign_fns }
+    }
+
+    /// The conditions on a static of `cell_statics` that verified code uses, at its first use
+    /// `span` (conditions 1 to 3 above): why it may not be used, or `None`
+    fn cell_static_reached(
+        &self,
+        id: DefId,
+        scan: &UnverifiedScan,
+        exported: &rustc_middle::middle::privacy::EffectiveVisibilities,
+    ) -> Option<String> {
+        use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+        let tcx = self.tcx;
+        let local = id.as_local()?;
+        let attrs = tcx.codegen_fn_attrs(id);
+        if attrs.contains_extern_indicator()
+            || attrs.link_section.is_some()
+            || attrs
+                .flags
+                .intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
+        {
+            return Some("it has a symbol or section that other code may link to (`#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`)".into());
+        }
+        if exported.is_exported(local) {
+            return Some(
+                "it is exported (`pub`: other crates may name it in code that Verus does not verify)"
+                    .into(),
+            );
+        }
+        if let Some(r) = scan.symbols {
+            return Some(r.into());
+        }
+        // (the symbol of the final build can differ from the one computed here, which includes
+        // the crate's `-C metadata`, so any name that looks like a mangled Rust symbol counts)
+        let symbol = tcx.symbol_name(Instance::mono(tcx, id)).name.to_string();
+        if let Some(f) = scan
+            .foreign_fns
+            .iter()
+            .find(|f| **f == symbol || f.starts_with("_R") || f.starts_with("_ZN"))
+        {
+            return Some(format!(
+                "the crate declares the foreign function `{f}`, which may name the symbol of a static of this crate"
+            ));
+        }
+        if scan.named.contains(&id) {
+            return Some("code of this crate that Verus does not verify names it (so does a constant context: a `const` or `static` item, an inline `const` block or an array length)".into());
+        }
+        None
+    }
+
+    /// The check of the uses of the statics of `cell_statics` in the MIR of one verified body (a
+    /// function or a closure), where a use is a constant that is the address of the static,
+    /// `&'static T` (condition 4 above). The locals that hold a reference derived from the static
+    /// (`&STATIC`, `&STATIC.f`, a copy of either) are followed through the body,
+    /// flow-insensitively.
+    fn check_cell_static_uses(&self, body: &Body<'tcx>, out: &mut Vec<HandoverFinding>) {
+        let tcx = self.tcx;
+        let mut errors: Vec<(Span, String)> = vec![];
+        // (without a static that is accepted, only a direct use of a static that holds a cell
+        // is looked for: a static of another crate)
+        let mut consts = PtrConsts { tcx, found: vec![] };
+        rustc_middle::mir::visit::Visitor::visit_body(&mut consts, body);
+        let mut used: HashSet<DefId> = HashSet::new();
+        for (span, st, ty) in consts.found.iter() {
+            match st {
+                Some(d) if self.static_holds(*d) => {
+                    if self.cell_statics.contains(d) {
+                        used.insert(*d);
+                        self.cell_static_uses.borrow_mut().entry(*d).or_insert(*span);
+                    } else if !(d.is_local() && self.funs.contains_key(&(self.path_of)(*d))) {
+                        // (a static of this crate that Verus knows is rejected at its definition)
+                        errors.push((
+                            *span,
+                            format!(
+                                "Verus does not support this use of the static `{}` in verified code, which holds a vstd cell or atomic: it is a static that Verus does not examine (of another crate, or not known to Verus)",
+                                tcx.def_path_str(*d)
+                            ),
+                        ));
+                    }
+                }
+                Some(_) => {}
+                // (a constant whose value could hold a reference to an accepted static, in a
+                // form that the check of the uses does not follow)
+                None => {
+                    if !self.cell_statics.is_empty()
+                        && self.holds(
+                            self.normalize(*ty),
+                            Unknown::ExceptParams,
+                            &mut HashSet::new(),
+                        )
+                    {
+                        errors.push((
+                            *span,
+                            format!(
+                                "Verus does not support this constant of type `{ty}` in verified code: it could hold a reference to a static that holds a vstd cell or atomic, whose uses Verus checks only where the static is named"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if !used.is_empty() {
+            self.cell_static_body_errors(body, &used, &mut errors);
+        }
+        for (span, msg) in errors {
+            out.push(HandoverFinding { span, msg, help: HELP_CELL_STATIC });
+        }
+    }
+
+    fn cell_static_body_errors(
+        &self,
+        body: &Body<'tcx>,
+        used: &HashSet<DefId>,
+        errors: &mut Vec<(Span, String)>,
+    ) {
+        use rustc_middle::mir::{Local, Place, ProjectionElem};
+        let tcx = self.tcx;
+        let static_of = |op: &Operand<'tcx>| -> Option<DefId> {
+            let Operand::Constant(c) = op else { return None };
+            static_const_of(tcx, c).filter(|d| used.contains(d))
+        };
+        // how an operand relates to the static: not at all, a reference derived from it, or a
+        // read through such a reference
+        enum Cls<'tcx> {
+            None,
+            Ref,
+            Read(Place<'tcx>),
+        }
+        // (a `Deref` of the reference first, then the projections that stay in the memory that it
+        // reaches: further `Deref`s of references read out of it, fields, variants, elements)
+        let shape_ok = |p: &Place<'tcx>| {
+            let mut it = p.projection.iter();
+            matches!(it.next(), Some(ProjectionElem::Deref))
+                && it.all(|e| {
+                    matches!(
+                        e,
+                        ProjectionElem::Deref
+                            | ProjectionElem::Field(..)
+                            | ProjectionElem::Downcast(..)
+                            | ProjectionElem::Index(_)
+                            | ProjectionElem::ConstantIndex { .. }
+                            | ProjectionElem::Subslice { .. }
+                    )
+                })
+        };
+        let place_ty = |p: &Place<'tcx>| p.ty(&body.local_decls, tcx).ty;
+        // (a reference read out of the static, or out of a reference to a reference to it, such as
+        // `atomic_with_ghost!`'s `let atomic = &($e)` with `$e = &STATIC.a`, counts as a reference
+        // derived from the static itself)
+        let class = |op: &Operand<'tcx>, tainted: &HashSet<Local>| -> Cls<'tcx> {
+            match op {
+                Operand::Constant(_) => {
+                    if static_of(op).is_some() {
+                        Cls::Ref
+                    } else {
+                        Cls::None
+                    }
+                }
+                Operand::Copy(p) | Operand::Move(p) => {
+                    if !tainted.contains(&p.local) {
+                        Cls::None
+                    } else if p.projection.is_empty()
+                        || (shape_ok(p) && matches!(place_ty(p).kind(), TyKind::Ref(..)))
+                    {
+                        Cls::Ref
+                    } else {
+                        Cls::Read(*p)
+                    }
+                }
+                _ => Cls::None,
+            }
+        };
+        let mut tainted: HashSet<Local> = HashSet::new();
+        loop {
+            let before = tainted.len();
+            for (_, data) in body.basic_blocks.iter_enumerated() {
+                for stmt in data.statements.iter() {
+                    let StatementKind::Assign(assign) = &stmt.kind else { continue };
+                    let (dest, rv) = &**assign;
+                    let derived = match rv {
+                        Rvalue::Use(op, _) => matches!(class(op, &tainted), Cls::Ref),
+                        Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) | Rvalue::RawPtr(_, p) => {
+                            tainted.contains(&p.local)
+                        }
+                        _ => false,
+                    };
+                    if derived && dest.projection.is_empty() {
+                        tainted.insert(dest.local);
+                    }
+                }
+            }
+            if tainted.len() == before {
+                break;
+            }
+        }
+        let msg = |what: &str| {
+            format!(
+                "Verus does not support this use of a static that holds a vstd cell or atomic in verified code: {what}. Verus accepts such a static only if each use of it in verified code is the receiver or an argument of a call whose result and whose other arguments hold no vstd cell, atomic or raw pointer, so that no reference to the static reaches code that Verus does not verify, which could write the cell through it and make verified code assume a stale value"
+            )
+        };
+        let plain_data = |t: Ty<'tcx>| {
+            t.walk().all(|a| {
+                a.as_type().is_none_or(|t| {
+                    matches!(
+                        t.kind(),
+                        TyKind::Bool
+                            | TyKind::Char
+                            | TyKind::Int(_)
+                            | TyKind::Uint(_)
+                            | TyKind::Float(_)
+                            | TyKind::Str
+                            | TyKind::Never
+                            | TyKind::Tuple(_)
+                            | TyKind::Array(..)
+                            | TyKind::Slice(_)
+                    )
+                })
+            })
+        };
+        // the types that a call's result and other arguments may have
+        let escape_ok = |ty: Ty<'tcx>| !self.may_hold_cell(ty);
+        let read_ok = |p: &Place<'tcx>, span: Span, errors: &mut Vec<(Span, String)>| {
+            if !shape_ok(p) {
+                errors.push((span, msg("a reference to the static is read through a second reference or borrowed itself")));
+            } else if !plain_data(place_ty(p))
+                && !(escape_ok(place_ty(p))
+                    && !place_ty(p).walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())))
+            {
+                errors.push((
+                    span,
+                    msg(&format!(
+                        "a value of type `{}` is read out of the static (only values whose types hold no reference, vstd cell, atomic or raw pointer may be)",
+                        place_ty(p)
+                    )),
+                ));
+            }
+        };
+        for (_, data) in body.basic_blocks.iter_enumerated() {
+            for stmt in data.statements.iter() {
+                let span = stmt.source_info.span;
+                // an operand that is used as a value: a reference may not be
+                let value =
+                    |op: &Operand<'tcx>, what: &str, errors: &mut Vec<(Span, String)>| match class(
+                        op, &tainted,
+                    ) {
+                        Cls::Ref => errors.push((span, msg(what))),
+                        Cls::Read(p) => read_ok(&p, span, errors),
+                        Cls::None => {}
+                    };
+                match &stmt.kind {
+                    StatementKind::Assign(assign) => {
+                        let (dest, rv) = &**assign;
+                        if tainted.contains(&dest.local) && !dest.projection.is_empty() {
+                            errors.push((span, msg("the static is written through a reference")));
+                        }
+                        let dest_ok = dest.projection.is_empty()
+                            && dest.local != rustc_middle::mir::RETURN_PLACE;
+                        match rv {
+                            Rvalue::Use(op, _) => match class(op, &tainted) {
+                                Cls::Ref if !dest_ok => errors.push((
+                                    span,
+                                    msg("a reference to the static is returned or stored in another value"),
+                                )),
+                                Cls::Ref => {}
+                                Cls::Read(p) => read_ok(&p, span, errors),
+                                Cls::None => {}
+                            },
+                            Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) => {
+                                if tainted.contains(&p.local) {
+                                    // (`&x` of a local `x` that holds a reference to the static is
+                                    // a reference to a reference to it, followed as one)
+                                    if !p.projection.is_empty() && !shape_ok(p) {
+                                        errors.push((
+                                            span,
+                                            msg("a reference to the static is borrowed again or read through a second reference"),
+                                        ));
+                                    } else if !dest_ok {
+                                        errors.push((
+                                            span,
+                                            msg("a reference to the static is returned or stored in another value"),
+                                        ));
+                                    }
+                                }
+                            }
+                            Rvalue::RawPtr(_, p) => {
+                                if tainted.contains(&p.local) {
+                                    errors.push((span, msg("a raw pointer is made from the static")));
+                                }
+                            }
+                            Rvalue::Discriminant(p) => {
+                                if tainted.contains(&p.local) && !shape_ok(p) {
+                                    errors.push((span, msg("an unexpected read of the static")));
+                                }
+                            }
+                            Rvalue::Cast(_, op, _) => {
+                                value(op, "a reference to the static is cast", errors)
+                            }
+                            Rvalue::UnaryOp(_, op) => {
+                                value(op, "the address of the static is used", errors)
+                            }
+                            Rvalue::BinaryOp(_, ops) => {
+                                value(&ops.0, "the address of the static is used", errors);
+                                value(&ops.1, "the address of the static is used", errors);
+                            }
+                            Rvalue::Aggregate(_, ops) => {
+                                for op in ops.iter() {
+                                    value(op, "a reference to the static is put in a struct, tuple, array or closure", errors);
+                                }
+                            }
+                            Rvalue::Repeat(op, _) => {
+                                value(op, "a reference to the static is put in an array", errors)
+                            }
+                            Rvalue::WrapUnsafeBinder(op, _) => {
+                                value(op, "a reference to the static is wrapped", errors)
+                            }
+                            Rvalue::ThreadLocalRef(_) => {}
+                            _ => errors.push((span, msg("an unexamined form of MIR in a body that uses the static"))),
+                        }
+                    }
+                    StatementKind::SetDiscriminant { place, .. } => {
+                        if tainted.contains(&place.local) {
+                            errors.push((span, msg("the static is written through a reference")));
+                        }
+                    }
+                    StatementKind::Intrinsic(i) => match &**i {
+                        rustc_middle::mir::NonDivergingIntrinsic::Assume(op) => {
+                            value(op, "the address of the static is used", errors)
+                        }
+                        _ => errors.push((
+                            span,
+                            msg("an unexamined intrinsic in a body that uses the static"),
+                        )),
+                    },
+                    StatementKind::FakeRead(_)
+                    | StatementKind::PlaceMention(_)
+                    | StatementKind::AscribeUserType(..)
+                    | StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Coverage(_)
+                    | StatementKind::ConstEvalCounter
+                    | StatementKind::BackwardIncompatibleDropHint { .. }
+                    | StatementKind::Nop => {}
+                }
+            }
+            let term = data.terminator();
+            let span = term.source_info.span;
+            match &term.kind {
+                TerminatorKind::Call { func, args, destination, .. } => {
+                    let mut tainted_arg = false;
+                    for a in args.iter() {
+                        tainted_arg |= matches!(class(&a.node, &tainted), Cls::Ref);
+                    }
+                    if matches!(class(func, &tainted), Cls::Ref | Cls::Read(_)) {
+                        errors.push((span, msg("the static is used as a function")));
+                    }
+                    for a in args.iter() {
+                        if let Cls::Read(p) = class(&a.node, &tainted) {
+                            read_ok(&p, span, errors);
+                        }
+                    }
+                    if tainted_arg {
+                        match func.ty(&body.local_decls, tcx).kind() {
+                            TyKind::FnDef(callee, cargs) => {
+                                // (the callee's type arguments, after substitution: a generic
+                                // callee can make an integer from the reference
+                                // (`t as *const T as usize`), which code that Verus does not
+                                // verify could write through; the callee's body is not examined,
+                                // so a type argument that holds or may hold a vstd cell, atomic
+                                // or raw pointer is rejected)
+                                for t in cargs.skip_binder().types() {
+                                    if !escape_ok(t) {
+                                        errors.push((
+                                            span,
+                                            msg(&format!("the call of `{}` has the type argument `{t}`, which holds or may hold a vstd cell, atomic or raw pointer, and a generic function could expose the address of the static as an integer, or hand the reference on, in a way that Verus does not see", tcx.def_path_str(*callee))),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => errors.push((
+                                span,
+                                msg("a reference to the static is passed to a call of a function value (a `dyn`, closure or function pointer)"),
+                            )),
+                        }
+                        let result = destination.ty(&body.local_decls, tcx).ty;
+                        if !escape_ok(result) {
+                            errors.push((
+                                span,
+                                msg(&format!("the call's result has type `{result}`, which holds or may hold a vstd cell, atomic or raw pointer, and so could hand out a reference to the static")),
+                            ));
+                        }
+                        for a in args.iter() {
+                            if matches!(class(&a.node, &tainted), Cls::None) {
+                                let t = a.node.ty(&body.local_decls, tcx);
+                                if !escape_ok(t) {
+                                    errors.push((
+                                        span,
+                                        msg(&format!("another argument of the call has type `{t}`, which holds or may hold a vstd cell, atomic or raw pointer, so the callee could store a reference to the static in it")),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                TerminatorKind::TailCall { args, .. } => {
+                    if args.iter().any(|a| !matches!(class(&a.node, &tainted), Cls::None)) {
+                        errors.push((
+                            span,
+                            msg("a reference to the static is passed to a tail call"),
+                        ));
+                    }
+                }
+                TerminatorKind::SwitchInt { discr, .. } => {
+                    if let Cls::Ref = class(discr, &tainted) {
+                        errors.push((span, msg("the address of the static is used")));
+                    }
+                }
+                TerminatorKind::Assert { cond, .. } => {
+                    if let Cls::Ref = class(cond, &tainted) {
+                        errors.push((span, msg("the address of the static is used")));
+                    }
+                }
+                TerminatorKind::Yield { value, .. } => {
+                    if let Cls::Ref = class(value, &tainted) {
+                        errors.push((span, msg("a reference to the static is yielded")));
+                    }
+                }
+                TerminatorKind::InlineAsm { .. } => {
+                    errors.push((span, msg("inline assembly in a body that uses the static")));
+                }
+                TerminatorKind::Drop { .. }
+                | TerminatorKind::Goto { .. }
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(..)
+                | TerminatorKind::Return
+                | TerminatorKind::Unreachable
+                | TerminatorKind::CoroutineDrop
+                | TerminatorKind::FalseEdge { .. }
+                | TerminatorKind::FalseUnwind { .. } => {}
+            }
+        }
+    }
+}
+
 pub(crate) fn check_handover<'tcx>(
     tcx: TyCtxt<'tcx>,
     krate: &Krate,
@@ -3201,8 +3887,23 @@ pub(crate) fn check_handover<'tcx>(
         drop_coroutines: std::cell::RefCell::new(HashSet::new()),
         drop_coroutines_done: std::cell::RefCell::new(HashSet::new()),
         holds_coroutines: std::cell::RefCell::new(Vec::new()),
+        markers_count: std::cell::Cell::new(true),
+        cell_statics: HashSet::new(),
+        cell_static_uses: std::cell::RefCell::new(HashMap::new()),
     };
     let mut findings = vec![];
+    // The statics that hold vstd cells or atomics and no other raw pointer
+    for local in tcx.hir_body_owners() {
+        let did: DefId = local.to_def_id();
+        if matches!(tcx.def_kind(did), DefKind::Static { .. })
+            && cx.funs.contains_key(&def_id_to_vir_path(did))
+        {
+            cx.body_id = did;
+            if cx.static_holds(did) && !cx.static_holds_other(did) {
+                cx.cell_statics.insert(did);
+            }
+        }
+    }
     for local in tcx.hir_body_owners() {
         let did: DefId = local.to_def_id();
         match tcx.def_kind(did) {
@@ -3247,8 +3948,10 @@ pub(crate) fn check_handover<'tcx>(
             DefKind::Static { .. } => {
                 // A static that Verus knows: verified code could store a raw pointer in it
                 // (through interior mutability: an `AtomicPtr`, a `Mutex`), where code that
-                // Verus does not verify may read it
-                if !cx.funs.contains_key(&def_id_to_vir_path(did)) {
+                // Verus does not verify may read it. A static that holds only vstd cells or
+                // atomics is accepted if no such code reaches it (`cell_statics`)
+                if !cx.funs.contains_key(&def_id_to_vir_path(did)) || cx.cell_statics.contains(&did)
+                {
                     continue;
                 }
                 cx.body_id = did;
@@ -3269,6 +3972,31 @@ pub(crate) fn check_handover<'tcx>(
         let body = tcx.mir_drops_elaborated_and_const_checked(local);
         let body = body.borrow();
         cx.check_body(&body, &mut findings);
+        cx.body_id = did;
+        cx.check_cell_static_uses(&body, &mut findings);
+    }
+    // The conditions on every static that holds a cell (not only the ones that verified code
+    // names: verified code can reach one through the reference in another static), which need
+    // the whole crate
+    let uses = cx.cell_static_uses.borrow().clone();
+    if !cx.cell_statics.is_empty() {
+        let scan = cx.unverified_scan();
+        let exported = tcx.effective_visibilities(());
+        let mut all: Vec<DefId> = cx.cell_statics.iter().copied().collect();
+        all.sort_by_key(|d| tcx.def_span(*d).lo());
+        for id in all {
+            if let Some(why) = cx.cell_static_reached(id, &scan, exported) {
+                let span = uses.get(&id).copied().unwrap_or_else(|| tcx.def_span(id));
+                let ty = tcx.type_of(id).instantiate_identity().skip_norm_wip();
+                findings.push(HandoverFinding {
+                    span,
+                    help: HELP_CELL_STATIC,
+                    msg: format!(
+                        "Verus does not support a static of type `{ty}` in verified code: verified code could store a raw pointer in it, where code that Verus does not verify may read it (it holds only vstd cells or atomics, which Verus accepts in a static that no code that Verus does not verify reaches, but {why})"
+                    ),
+                });
+            }
+        }
     }
     findings
 }
