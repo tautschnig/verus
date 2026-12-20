@@ -208,7 +208,9 @@ Verus checks this wherever such a value passes to code that it does not verify:
    This list is what the check collects. It does not cover trusted code that builds a value whose
    type has verified code, or a `dyn` value, and runs it, or that keeps a pointer that it
    is handed where other code reads it: the first assumption below covers those.
- * statics whose type holds a raw pointer (verified code could store one in it).
+ * statics whose type holds a raw pointer (verified code could store one in it), except a static
+   that holds only vstd cells and atomics and that no code that Verus does not verify reaches
+   (see the end of this section).
 
 A verified `Drop` impl of a type that lends a place is rejected: its `&mut self` may be a value that
 code that Verus does not verify owned and changed (it built the value, or took it from a place that
@@ -394,12 +396,62 @@ hands such a value or a reference to one only to code that takes a permission or
 `writes_no_tracked_memory`. A value that holds one counts as holding a raw pointer, with one
 exception that carries a claim that can be read: a closure that captures an `Arc` of a struct
 with a `PAtomicU32` may be passed to vstd's `thread::spawn` (`only_runs_its_closure`, see
-above). Known cost: a static whose type holds a cell or atomic is rejected, as any static that
-holds a raw pointer, so the example `statics` (a `static Lazy<X>` whose `Lazy` holds a `PCell`)
-fails. Accepting such a static when no code of the crate that Verus does not verify names it
-would not be enough: a verified function can return a reference to the static (also inside a
-struct, an `Option` or from a trait impl, and to another crate) to such code, and a symbol name
-(`#[link_name]`, `#[link_section]`) reaches a private static without naming it.
+above).
+
+A `static` whose type holds a cell or atomic (and no other raw pointer, `PPtr` or `dyn` value) is
+accepted only if code that Verus does not verify cannot get a reference to it. Such code could
+make a pointer from the reference and write the cell (its contents are in an `UnsafeCell`), and
+verified code would then rely on an invariant of the cell that no longer holds. Verus checks the
+following, so it is not an assumption about unverified code. Conditions 1 to 3 hold for every
+such static of the crate, also one that no verified code names: verified code can reach it through
+the reference that another static holds (`static B: &'static S = &A`), and the initializer of
+another static, exec or not, is code that condition 2 counts.
+
+ 1. The static belongs to the crate being compiled and is not exported: not `pub` (by rustc's
+    effective visibility, so a `pub` static in a private module that nothing re-exports is fine;
+    `pub(crate)` is fine, since other crates cannot name it), and it has no symbol or section
+    that other code can link to (`#[no_mangle]`, `#[export_name]`, `#[used]`,
+    `#[link_section]`). The rule is the same for a binary crate as for a library: a `pub` static
+    at the root of a binary is rejected too, although no other crate can depend on it; make it
+    `pub(crate)` or private.
+ 2. No body of the crate that Verus does not verify names it: an `external` or `external_body`
+    function (whatever mode attribute it carries), an `assume_specification` item, a `const`
+    item, the initializer of another static, an array length, or a closure in any of them. Such
+    a body can pass the reference to any code, or keep it in a constant of a type that is not a
+    reference (`Some(&STATIC)`).
+ 3. The crate has no `extern` static, no item with `#[link_name]`, no inline or global assembly,
+    and no `extern` function whose name is the static's symbol or looks like a mangled Rust
+    symbol (starts with `_R` or `_ZN`): those can name a private static by its symbol. Another
+    `extern` function is no hazard.
+ 4. In every verified body (function or closure), each use of the static is a reborrow of it
+    (`&STATIC`, `&STATIC.f`), a copy of such a reference into a local variable, an argument of
+    a call of a function item (the receiver or another argument), or a read of a scalar, tuple
+    or array of scalars through it. The call's result type, the types of its other arguments
+    and the callee's type arguments, after substitution, must hold no vstd cell, atomic or raw
+    pointer and be no type that could (a type parameter, a projection, an opaque, `dyn` or
+    closure type). `LAZY_X.get()` in `examples/statics.rs` returns `&X`, which holds none. The
+    callee's body is not looked at: the rule is on the types at the call. Any other use is
+    rejected: the reference returned, stored in a struct, tuple, `Option` or array, captured by a
+    closure, cast, compared, made a raw pointer, passed to a call of a function value, or
+    borrowed again; a call whose result or whose other argument could hold a reference to the
+    static (a verified method that returns `&self.cell`, a callee that writes the reference into
+    a `&mut Option<&Cnt>`); and a copy out of the static of a value that holds a reference or a
+    cell. A static of another crate that holds a cell is rejected where verified code uses it,
+    so a library that returns a reference to its private static is rejected in the library.
+
+What stays an assumption: an address as an integer that verified code makes of a cell (a
+verified function that takes `&Cnt` and makes the integer itself, called as `h(&CNT)`) is handed
+on like any other integer made of a pointer, and the assumption above about pointers made from
+integers covers writes through it. The rule on type arguments in 4 only rejects the direct forms
+of it. A write through a reference to a plain field of the static (`&CNT.plain` handed on as a
+pointer) is within the same assumption. What the check does not cover: objects that are added at
+link time (a `build.rs` that adds a `.o` file, `-C link-arg`) and code that is compiled only under
+a `cfg` that Verus does not see are code that Verus does not verify, and the provenance
+assumption covers them: such code writes only through pointers that it was handed or memory that
+it allocated, and no symbol of a static of this crate is such a pointer. The check works on
+rustc's MIR of the body after borrow checking, and is flow-insensitive for locals: it rejects a
+program that stores a reference in a local only to copy it into a struct on a path that never
+runs. With `--no-lifetime` the hand-over check does not run.
 
 No case is left undecided. What the check does not see is exactly what the first assumption
 excludes (a trusted function that keeps a pointer where other code reads it, or builds a value of

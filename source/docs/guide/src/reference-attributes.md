@@ -459,3 +459,6 @@ The attribute is not trusted. It only makes the check reject more, so it is allo
 the address of memory that a `PointsTo` tracks, and its cells (`PCell`) and atomics
 (`PAtomic*`), whose contents a permission tracks and which code can write through a shared
 reference.
+A static that holds only such cells and atomics is accepted when no code that Verus does not
+verify can reach it and verified code does not let a reference to it escape (see the
+[raw-pointer rule](./tcb.md)).
