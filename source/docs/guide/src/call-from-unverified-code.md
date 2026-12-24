@@ -56,7 +56,202 @@ For unverified implementations of `Drop`, this onus is on the user to meet this 
 
 > [!CAUTION]
 > In particular, the user is responsible for not instantiating generic type parameters
-> with types whose destructor might panic.
+> with types whose destructor might panic, in unverified code (see below for what Verus checks).
+
+### What Verus checks about drops
+
+Verus relies on a drop not unwinding at these places:
+
+- the body of a `no_unwind` function (also `no_unwind when e`), including a method of a trait
+  impl whose trait method is `no_unwind`;
+- an invariant block (`open_local_invariant!`, `open_atomic_invariant!`);
+- a call that takes a mutable reference to a field of a datatype with a type invariant.
+
+In the body of an atomic function and in an atomic invariant block, it relies on more: running any
+`Drop` implementation is a step of its own there, so no `Drop` implementation may run at all, even
+a verified one.
+
+Verus runs two checks of the drops at these places. One reads the body of each verified function
+once, with the types of the generic code: it rejects a drop of a value whose type has an
+unverified `Drop` implementation of a crate that Verus built, or whose drop glue it cannot see (a
+`dyn` type, a projection of a type parameter), and it also rejects a generic function that does
+this with a type that does not depend on its type parameters, whether or not anything
+instantiates the function. The other checks the instances of the functions that a crate runs, that
+is, with the type arguments filled in, and is described in the rest of this section. For each instance of a verified function, it looks at the
+values that may be dropped at these places and at the callees that Verus does not verify (the
+standard library, `external_body` functions, functions with an `assume_specification`), whose
+code it reads with the same type arguments, to any depth. It rejects:
+
+- a drop of a value whose type has an unverified `Drop` implementation of a crate that Verus built
+  (this crate or an imported one), or whose drop glue it cannot see (a `dyn` type);
+- a callee that may do such a drop, also through a value moved into an `atomically` block;
+- a call through a `dyn` value whose implementation (in this crate, or in an imported crate that
+  made the value) may do such a drop. Two imported crates that do not import each other are
+  compared too: one calls a trait method through `dyn` where Verus relies on no unwinding, and the
+  other has an implementation of it that may do such a drop;
+- a drop of a value of a type of the standard library whose `Drop` implementation runs a method of
+  a type argument that is the user's (`BufWriter<W>` calls `W::write`), if that method is not
+  verified or may unwind: the code of the `Drop` implementation is read with the type arguments,
+  and so is the code of the standard library functions that it calls with a type of the user (the
+  user's type needs no `Drop` implementation: `BinaryHeap`'s `PeekMut` calls `Ord::cmp`);
+- in an atomic context, a drop that runs any `Drop` implementation.
+
+Verus also rejects the following, because it cannot see what they run: a call through a function
+pointer or a `dyn Fn` value, a callee whose code is not available, a chain of calls too long to
+follow, an instance whose type arguments cannot be resolved, and a call through a `dyn` value of a
+trait whose implementations may come from an imported crate that was built without this check.
+
+A generic `no_unwind` function is checked for the type arguments that verified code uses where it
+relies on the function not unwinding. What the generic body shows is checked in the library whether
+or not anything instantiates the function (the first check above). What only a type argument
+shows, such as a type parameter that stands for a type with an unverified `Drop` implementation, is
+checked by the crate that instantiates the function, if Verus verifies that crate.
+
+Verus trusts, without checking:
+
+- unverified code, and the instances that it makes in crates that Verus does not verify: if such
+  code instantiates a verified generic function, or makes a `dyn` value that verified code calls,
+  with a type whose `Drop` implementation panics, Verus does not see it (see the caution above).
+  Within a crate that Verus verifies, the instances that its unverified functions make are checked
+  where they reach one of the places above, as far as the compiler lists them: for a binary, every
+  instance that `main` reaches; for a library, those that its exported and its verified functions
+  reach;
+- the `Drop` implementations of the standard library and of crates that Verus did not build,
+  unless a type argument is the user's (see above);
+- a function with `external_body` or an `assume_specification` that is `no_unwind` and gets
+  nothing from its caller: its type arguments and the types of its parameters and result are
+  scalars, `str`, references, slices, arrays, tuples, or datatypes of these types without an
+  unverified `Drop` implementation (no `dyn` value, closure or function pointer, and no type
+  parameter that stands for another type), and it has no type argument at all (below).
+  Such a function keeps its `no_unwind` claim, which states that the values that its own code
+  makes, of types that its author knows, are not dropped by a panicking `Drop`. This is part of
+  the trust in the claim of an `external_body` function or an `assume_specification`. A value
+  that the function names itself reaches it without passing through its type arguments or
+  signature, and Verus does not see it: a value kept in a `static` or a thread-local, and a value
+  handed over as a raw pointer (or an address) that the function casts back to the type of the
+  value. The author's claim covers these.
+  A callee that gets a closure or a `dyn` value is read instead. So is a callee that has a type
+  argument, unless it is a function of `core`, `alloc` or `std`: what its bounds select (a trait
+  method that it calls with a type parameter) is decided by the type arguments of the call, so it
+  can be code of the caller's crate, for any type, `u8`, `Vec<u8>`, a tuple, `&str` or `()`
+  included, which the claim of the callee does not cover. The body of such a generic function
+  is read for every type argument, so a false claim in it is caught, also where the bounds of
+  the type parameter are markers (`T: Send`): a blanket impl that the body selects with the
+  parameter (`<T as Mk>::mk()` with `impl<T: Send> Mk for T`) is read, and so is its code. A body
+  that is clean is accepted for every type argument. The read reaches everything that the body
+  calls, so a body that calls `format!` or `println!` is rejected for every type argument, `u8`
+  included: the code of `std::fmt::format::format_inner` and `std::io::_print` is not available
+  (their argument type, `fmt::Arguments`, holds function pointers). A call of `to_string` with
+  `T: Display` or of `HashMap<u8, u8>::insert` is accepted there for std types. A function that
+  is not generic is trusted if it gets nothing of the kinds above: it names the code that it
+  runs itself. The same holds
+  in an atomic context for a callee whose specification says that it is atomic.
+  The trust is in the claim, and the claim of a function covers the code that the function names
+  itself. When the code of such a function is read (because its signature is not plain, or it
+  has a type argument), a function that this code calls by name, and that Verus does not
+  verify, is covered by the claim if its own signature is plain, whether or not it has a claim
+  itself, and so are the functions that it calls by name, and so on. The claim covers also a
+  `dyn` value that such a plain function reads from a `static` and calls. A function that the code
+  reaches through a value of its caller is not the author's code: a method called through a `dyn`
+  value, or a trait method that is resolved with a type that the caller gave. It is covered only
+  by a claim of its own (`no_unwind`, or `atomic` in an atomic context), and is read otherwise, as
+  is any function that Verus does not verify and that is reached with no claim above it (an
+  `external_body` impl method of a trait method that is not `no_unwind`, reached through a `dyn`
+  call, is one). A claim `no_unwind when e` is a claim of its own only for a callee of a call in
+  verified code, where Verus checks `e` (for a method called through `dyn`, the `e` of the trait
+  method, so the same claim of every implementation counts, if the vtable is made in the same
+  crate as the call; if another crate makes it, the condition does not count there, and the
+  implementation method is rejected if it may drop a value with an unverified `Drop`
+  implementation for any argument); below that, the claim of a body that
+  names the callee covers it, and otherwise the callee is read, as nothing checks `e` there, and so
+  is a callee that has a type argument, whatever `e` says. The functions of
+  `core`, `alloc` and `std` are the exception: they are trusted when their signature is plain,
+  with or without a specification, and the code of the standard library is not read there. A function of `core`, `alloc` or `std` that is given a type of the user's (a datatype that is
+  not std's, a closure, a function, or a `dyn` type, also inside `&`, `&mut`, `Box`, a tuple or
+  another std type) for a type parameter that its bounds let it call code of (a trait with a
+  method, a constant or a type, or a projection bound; the arguments of the trait of a trait
+  method count, so `<u8 as Into<W>>::into` holds `W`) is read, and the std code that calls the
+  user's impls is followed. This is complete for the user's code that std can select: std code
+  cannot name a trait of the user's, so an impl of the user's that std code selects is an impl of
+  a trait of std (or of another library) whose trait reference names, by the orphan rules, a type
+  of the user's, a closure, or a fundamental wrapper of one (`&W`, `&mut W`, `Box<W>`, `Pin<W>`);
+  that type is a generic argument of the callee or of its bound, and an associated type that a
+  user impl sets is replaced by its value. A `dyn` value can hide such a type (the coercion is in
+  the user's code), so any `dyn` counts. A std function whose bounds give no code to such a type
+  (`mem::swap`, `Vec::len`), and one that gets std types only, keep the trust by a plain
+  signature.
+  The covering rule is not used in an atomic context, where
+  only the claim `atomic` of the callee itself counts.
+
+The check runs unless `--no-lifetime` or `--no-check-drops` is given (a crate that is exported and
+built with `--no-check-drops` runs it and records what it finds, as described next).
+
+A library that is built with `--no-check-drops` and `--export` (and verifies its function bodies)
+still runs both parts of the check on its own code, as a build without the option does: the check
+on the instances, over every function it has that is not generic, including the ones that it never
+calls (public functions, trait impl methods, `Drop` impls, and methods that are reached only
+through a `dyn` vtable, a function pointer in a `static` or `const`, or drop glue), and the check
+of the body of each verified function, which also sees the drops of a generic function that
+nothing in the library instantiates. What they find is not an error in the library.
+The library records each problem in its export (the crate, the function, the reason and the
+source location) and the build prints one warning that says how many problems it found (counted
+by source location: a generic function that is used with several types is one problem) and that
+crates importing the library will report them. The library also exports which trait methods it
+calls through a `dyn` value where Verus relies on no unwinding or on atomicity, and which of its
+vtable methods break that, as a library built with the check does. For the importing crates:
+
+- A crate that imports such a library and runs the check reports each recorded problem as an
+  error that names the library, the function and the reason, and says that the library was built
+  with `--no-check-drops`. The problem is reported whether or not the importing crate calls the
+  function. Where the importing crate's own check follows the code of the library to the same
+  problem, it is reported once, as the recorded error. Where the importing crate (or a crate
+  between them) makes a vtable for a trait method that the library calls through `dyn` in a
+  place that relies on no unwinding or on atomicity, the impl method is checked there, as for any
+  library: a crate built with `--no-check-drops` records it, and a crate that runs the check
+  rejects it. A verified impl method must be `no_unwind` where the library relies on no
+  unwinding, and atomic where it relies on atomicity, as in one crate (no trait method can be
+  atomic, so it is rejected there); an `external_body` impl method is checked for its drops.
+- A crate that is built with `--no-check-drops` itself accepts the recorded problems. If it is
+  exported, it passes on the problems of the libraries that it imported, so a crate that imports
+  it and runs the check reports them too.
+- Generic functions of the library that only an importing crate instantiates are checked on the
+  instances of the importing crate, as for any other library. What the library's check of the
+  bodies rejects in a generic function (a drop of a projection of a type parameter, or of a value
+  whose type does not depend on the parameters) is recorded and reported by the importing crate
+  whatever the importing crate makes of the function, as the library would be rejected if it were
+  built with the check.
+- A crate that imports a library built with `--no-check-drops` also follows its code as
+  described below for libraries that did not run every check. This adds rejections only.
+- A library that is built with `--no-check-drops` and is not exported cannot be imported, and its
+  build is as it was: the check does not run.
+
+A library that is built with `--no-lifetime` (the check needs the lifetime checks' MIR and cannot
+run there), with `--no-verify`, or with one of the options that verify only a part of the crate
+(`--verify-root`, `--verify-module`, `--verify-function`, `--verify-only-module`) did not run
+every check, and records nothing. A crate that imports it treats the library's verified functions
+like functions that Verus does not verify (this is also what happens to a library that is built
+with `--no-check-drops` and was not verified):
+
+- Where verified code of the importing crate relies on no unwinding, a call to such a function, and
+  a drop of a value whose `Drop` implementation is one of the library's (also as a field of a
+  value, or inside `Vec`, `Option` or `Box`), is followed through the code of the function or
+  implementation and the functions that it calls, to any depth. If the code is not available, the
+  call or drop is rejected.
+- The library's own invariant blocks and `no_unwind` or atomic bodies are checked in the importing
+  crate, since the library did not check them. They are checked for the instances of its generic
+  functions that the importing crate lists, and for each function (generic or not) that code of the
+  importing crate reaches, by a call, by naming it (as a function pointer, for example) or by
+  making a closure, through the code of the importing crate and through the code of the library's
+  verified functions that it reaches so, to any depth.
+- Not followed to find such a function: the code of the library's functions that Verus does not
+  verify, the entries of a `dyn` vtable, drop glue outside the places that rely on no unwinding,
+  and function pointers in a `static` or `const` of the library. A verified function of the library
+  that is reached only in one of these ways is not checked by anyone. A function that the
+  importing crate does not reach is not checked by anyone either.
+
+A call through a `dyn` value of a trait that an imported crate calls where Verus relies on no
+unwinding is rejected if the check did not run on one of the imported crates (its vtables are not
+known).
 
 # Warning
 
