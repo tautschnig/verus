@@ -490,6 +490,14 @@ fn run_passes(
     let second_pass = !first_pass_failed && verifier.has_second_compile_pass();
     let second_pass_result = if second_pass {
         let do_compile = verifier.compile || verifier.via_cargo_args.is_some();
+        let mut rustc_args = rustc_args;
+        if verifier.exports() {
+            // The drop check of a crate that imports this one follows the code of this crate's
+            // functions that Verus does not verify (and of all of them if a check did not run
+            // here), also of the ones that are not generic, whose MIR rustc leaves out of the
+            // metadata of a build that generates code (see `mir_drops`)
+            rustc_args.push("-Zalways-encode-mir".to_string());
+        }
         // (this also combines the dep-info files of the two passes)
         run_with_erase_macro_compile(
             rustc_args,

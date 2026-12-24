@@ -1988,6 +1988,49 @@ fn main() {}
 }
 
 test_verify_one_file! {
+    // a verified impl method that a `dyn` call in an atomic function reaches is not atomic
+    // (no trait method can be): the same program in two crates is in no_unwind_drops_crates.rs
+    #[test] atomic_dyn_call_reaches_verified_impl_method r#"use vstd::prelude::*;
+use vstd::invariant::*;
+verus! {
+pub trait Tr { fn m(&self) opens_invariants none no_unwind; }
+pub struct W;
+impl Tr for W { fn m(&self) { } }
+pub struct P;
+impl InvariantPredicate<int, u8> for P { open spec fn inv(k: int, v: u8) -> bool { true } }
+#[verifier::atomic] #[verifier::external_body]
+pub fn at(d: &dyn Tr) opens_invariants none no_unwind { d.m(); }
+pub fn go(Tracked(i): Tracked<&AtomicInvariant<int, u8, P>>, d: &dyn Tr) {
+    open_atomic_invariant!(i => inner => { at(d); });
+}
+pub fn mk() -> (r: Box<dyn Tr>) { Box::new(W) }
+} // verus!
+fn main() {}
+"#.to_string() => Err(err) => assert_any_vir_error_msg(err, "calls a verified function that is not atomic")
+}
+
+test_verify_one_file! {
+    // control: the impl method is `external_body`
+    #[test] atomic_dyn_call_reaches_external_impl_method r#"use vstd::prelude::*;
+use vstd::invariant::*;
+verus! {
+pub trait Tr { fn m(&self) opens_invariants none no_unwind; }
+pub struct W;
+impl Tr for W { #[verifier::external_body] fn m(&self) { } }
+pub struct P;
+impl InvariantPredicate<int, u8> for P { open spec fn inv(k: int, v: u8) -> bool { true } }
+#[verifier::atomic] #[verifier::external_body]
+pub fn at(d: &dyn Tr) opens_invariants none no_unwind { d.m(); }
+pub fn go(Tracked(i): Tracked<&AtomicInvariant<int, u8, P>>, d: &dyn Tr) {
+    open_atomic_invariant!(i => inner => { at(d); });
+}
+pub fn mk() -> (r: Box<dyn Tr>) { Box::new(W) }
+} // verus!
+fn main() {}
+"#.to_string() => Ok(())
+}
+
+test_verify_one_file! {
     // relies on a drop that may unwind, or on an atomic step
     #[test] all_v05_atomic_callee_generic r#"use vstd::prelude::*;
 use vstd::invariant::*;

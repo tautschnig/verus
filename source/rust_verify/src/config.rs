@@ -398,7 +398,7 @@ pub struct VerusCli {
     #[arg(long)]
     pub no_cheating: bool,
 
-    /// Do not check the implicit drops of no_unwind and atomic exec functions (found in rustc's MIR) against unverified Drop impls of the crate
+    /// Do not report problems found by the check of the implicit drops of no_unwind and atomic exec functions (found in rustc's MIR) against unverified Drop impls of the crate. With --export, the check still runs and its findings are recorded in the export: crates that import this one and run the check report them
     #[arg(long)]
     pub no_check_drops: bool,
 

@@ -60,7 +60,8 @@
 //! to `open_invariant_end`. The bodies of closures defined in verified functions are checked
 //! for invariant blocks too.
 //!
-//! `--no-check-drops` turns the check off.
+//! `--no-check-drops` turns the check off, except in a crate that exports: there it runs, and its
+//! findings are recorded in the export like those of the check on the instances (`mir_drops`).
 
 use crate::verus_items::{OpenInvariantBlockItem, VerusItem, VerusItems};
 use rustc_hir::def::DefKind;
@@ -162,6 +163,10 @@ fn drop_glue_of<'tcx>(
 pub(crate) struct IntraFinding {
     pub span: rustc_span::Span,
     pub msg: String,
+    /// the verified function (not the closure in it) whose body has the problem
+    pub function: String,
+    /// what is relied on there (for example "an invariant block")
+    pub context: String,
 }
 
 /// For each basic block that is not on a cleanup path, the invariant blocks open when it runs
@@ -374,7 +379,12 @@ pub(crate) fn check_drops_body<'tcx>(
                             )
                         }
                     };
-                    findings.push(IntraFinding { span: term.source_info.span, msg: problem });
+                    findings.push(IntraFinding {
+                        span: term.source_info.span,
+                        msg: problem,
+                        function: tcx.def_path_str(tcx.typeck_root_def_id(did)),
+                        context: context.to_string(),
+                    });
                 }
             }
         }

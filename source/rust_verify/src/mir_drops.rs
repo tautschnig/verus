@@ -92,8 +92,13 @@
 //! - otherwise (a, b), an impl of this crate that Verus knows (verified, or `external_body`) is
 //!   fine: Verus requires `Drop` impls to be `no_unwind`. An impl of this crate that Verus
 //!   doesn't know (an unverified impl, or the impl of a type given an
-//!   `external_type_specification`) may unwind. Impls of other crates (std's, a dependency's)
-//!   are trusted not to unwind, as before; they are listed with `VERUS_CHECK_DROPS_VERBOSE=1`;
+//!   `external_type_specification`) may unwind, and so may such an impl of an imported crate that
+//!   Verus built (its facts list them). Impls of other crates (std's, a dependency that Verus did
+//!   not build) are trusted not to unwind, as before; they are listed with
+//!   `VERUS_CHECK_DROPS_VERBOSE=1`. A verified impl of an imported crate that did not run every
+//!   check (`is_verified`) is followed through its code, like any function of such a crate; a
+//!   verified impl of an imported crate that did is checked in its instance, which the drop
+//!   relies on;
 //! - drop glue the pass cannot see is reported (that of a `dyn` type, an unnormalized
 //!   projection, or a coroutine: it may run any `Drop` impl).
 //!
@@ -102,15 +107,51 @@
 //! prevention makes of exec variables, none of which the compiled program has. Its drops are the
 //! compiled program's.
 //!
-//! `--no-check-drops` turns the check off.
+//! # Other crates
+//!
+//! A function of another crate is checked here as the instances of it that this crate lists (the
+//! generic ones; a non-generic function was checked in its own crate). It counts as verified only
+//! if its crate was built with the lifetime checks, the drop check and the verification of function
+//! bodies (`is_verified`); otherwise it is followed like an `external_body` function. Its compiled
+//! MIR has no markers of the invariant blocks: the crate exports the source spans of their bodies,
+//! and a place of the MIR counts as inside a block if its span (at the call, for code that MIR
+//! inlining put there) lies in one (`block_context`); where a span cannot be found, it counts as
+//! inside. A crate that is exported keeps the MIR of all its functions in its metadata, so that
+//! an importing crate can follow the non-generic ones.
+//!
+//! A call through a `dyn` value may run a vtable method that another crate made, and the vtable
+//! may be made in a non-generic function of that crate, which this crate's list does not see.
+//! Each crate therefore exports, from its own check, the vtable methods of its list that would
+//! break a reliance point (`DynFacts::problems`) and the trait methods that it calls through `dyn`
+//! at a reliance point (`DynFacts::relied`), with those of the crates that it imported. A call
+//! through `dyn` here fails if an imported crate has a problem for the trait method (whatever the
+//! type arguments of the `dyn` type), and every implementation in this crate's list of a trait
+//! method that an imported crate relies on is checked as if a reliance point called it. If the
+//! check did not run on an imported crate (or on one that it imported), its vtables are not known
+//! and a call through `dyn` at a reliance point fails.
+//!
+//! `--no-check-drops` turns the check off, except for a crate that is exported (and verified): that
+//! crate runs it as well, and records its findings in the export (`DropCheckMode::Record`) instead
+//! of reporting them. A crate that imports it and runs the check reports each recorded finding as
+//! an error. The crate's own check covers every function of the crate that is not generic,
+//! also those that nothing in the crate calls and that other crates reach by a function pointer, a
+//! vtable, drop glue or a plain call (the roots above). A crate built with `--no-check-drops` that
+//! is exported passes on the findings of the crates that it imported, and exports the `dyn` facts
+//! above as a crate with the check does, so that the crates that import it check their vtables
+//! against the trait methods that it calls through `dyn` where Verus relies on no unwinding. A
+//! problem that the importing crate's own walk reaches again is reported once. The facts keep saying that
+//! the check did not run on the crate (`ChecksRun::drops`), so the importing crate still follows
+//! the code of such a crate as described above; the recorded findings only add rejections.
 
-use crate::fun_facts::{FunFacts, FunFactsTable, NoUnwindFact};
+use crate::fun_facts::{
+    DynFacts, FunFacts, FunFactsTable, InvariantBlock, NoUnwindFact, RecordedFinding, VtableProblem,
+};
 use crate::mono_items::MonoItems;
 use crate::verus_items::{OpenInvariantBlockItem, VerusItem, VerusItems};
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{
-    BasicBlock, Body, BorrowKind, Local, Operand, Rvalue, START_BLOCK, StatementKind,
+    BasicBlock, Body, BorrowKind, Local, Operand, Rvalue, START_BLOCK, SourceInfo, StatementKind,
     TerminatorKind,
 };
 use rustc_middle::ty::{
@@ -216,6 +257,86 @@ pub(crate) struct DropFinding {
     pub span: Span,
     pub msg: String,
     pub notes: Vec<(Span, String)>,
+    /// the instance with the problem
+    pub function: String,
+    /// what is relied on there (for example "an invariant block"), if it is a place of a function
+    pub context: String,
+}
+
+/// How the check is used
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropCheckMode {
+    /// the findings are errors, and the problems that imported crates recorded are reported
+    Enforce,
+    /// the crate was built with `--no-check-drops` and exports: the findings are recorded in
+    /// the export for the crates that import it
+    Record,
+}
+
+/// `s` without the prefix `krate::` of the paths that name an item of that crate (the crate's own
+/// build prints its items without it)
+fn without_crate_prefix(s: &str, krate: &str) -> String {
+    let prefix = format!("{krate}::");
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(&prefix) {
+        let (before, after) = rest.split_at(i);
+        out.push_str(before);
+        let boundary = !before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':');
+        if boundary {
+            rest = &after[prefix.len()..];
+        } else {
+            out.push_str(&prefix);
+            rest = &after[prefix.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The findings of the check of the bodies as facts for the export
+pub(crate) fn recorded_body_findings(
+    tcx: TyCtxt<'_>,
+    findings: &[crate::mir_drops_body::IntraFinding],
+) -> Vec<RecordedFinding> {
+    let krate = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string();
+    let sm = tcx.sess.source_map();
+    findings
+        .iter()
+        .map(|f| RecordedFinding {
+            krate: krate.clone(),
+            function: f.function.clone(),
+            context: f.context.clone(),
+            reason: f.msg.clone(),
+            location: sm.span_to_diagnostic_string(f.span),
+        })
+        .collect()
+}
+
+/// The findings as facts for the export (`location` is the text of the source location)
+pub(crate) fn recorded_findings(tcx: TyCtxt<'_>, findings: &[DropFinding]) -> Vec<RecordedFinding> {
+    let krate = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string();
+    let sm = tcx.sess.source_map();
+    findings
+        .iter()
+        .map(|f| RecordedFinding {
+            krate: krate.clone(),
+            function: f.function.clone(),
+            context: f.context.clone(),
+            reason: std::iter::once(f.msg.clone())
+                .chain(
+                    f.notes
+                        .iter()
+                        .map(|(sp, n)| format!("; {n} (at {})", sm.span_to_diagnostic_string(*sp))),
+                )
+                .collect::<Vec<_>>()
+                .concat(),
+            location: sm.span_to_diagnostic_string(f.span),
+        })
+        .collect()
 }
 
 /// For each basic block that is not on a cleanup path, the invariant blocks open when it runs
@@ -296,6 +417,95 @@ fn facts_of<'a, 'tcx>(
     table.get(&path_of(tcx, verus_items, root)?)
 }
 
+/// Whether Verus verified the function: an executable function with a body that it verifies, and,
+/// for a function of another crate, one whose crate was built with the lifetime checks, the
+/// check of drops and the verification of function bodies (the facts record the checks that
+/// ran). Otherwise it is trusted as an `external_body` function is, and followed where verified
+/// code relies on it.
+fn is_verified(def: DefId, f: &FunFacts) -> bool {
+    f.verified_exec()
+        && (def.is_local() || (f.checks.verify && f.checks.lifetime && f.checks.drops))
+}
+
+/// The `Drop::drop` methods of this crate's impls of `Drop` that Verus does not know: the facts
+/// have no entry for them (they are neither verified nor given a specification). The drop check
+/// of a crate that imports this one distrusts them, as it does those of its own crate.
+pub(crate) fn unverified_drop_impls(
+    tcx: TyCtxt<'_>,
+    verus_items: &VerusItems,
+    table: &FunFactsTable,
+) -> Vec<Path> {
+    let Some(drop_trait) = tcx.lang_items().drop_trait() else { return vec![] };
+    let mut out = vec![];
+    for imp in tcx.all_impls(drop_trait) {
+        if !imp.is_local() {
+            continue;
+        }
+        for item in tcx.associated_item_def_ids(imp) {
+            if tcx.def_kind(*item) == DefKind::AssocFn
+                && facts_of(tcx, verus_items, table, *item).is_none()
+            {
+                if let Some(p) = path_of(tcx, verus_items, *item) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The file and the byte range in it of the source that `span` comes from (the call site of a
+/// macro, if it comes from one), or `None` if there is none
+pub(crate) fn source_range(tcx: TyCtxt<'_>, span: Span) -> Option<(String, u32, u32)> {
+    let span = span.source_callsite();
+    if span.is_dummy() {
+        return None;
+    }
+    let sm = tcx.sess.source_map();
+    let lo = sm.lookup_byte_offset(span.lo());
+    let hi = sm.lookup_byte_offset(span.hi());
+    if lo.sf.start_pos != hi.sf.start_pos {
+        return None;
+    }
+    Some((lo.sf.name.prefer_local_unconditionally().to_string(), lo.pos.0, hi.pos.0))
+}
+
+/// Whether the terminator or statement with `info`, in the compiled (optimized) MIR of a function
+/// of another crate, is inside an invariant block of that function, and inside an atomic one.
+/// That MIR has no markers, so this goes by the spans of the blocks that the crate exported. An
+/// inlined callee's code counts at the call. Where the position cannot be found, it counts as
+/// inside (fail closed).
+fn block_context<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    info: SourceInfo,
+    blocks: &[InvariantBlock],
+) -> (bool, bool) {
+    let (mut span, mut scope) = (info.span, info.scope);
+    for _ in 0..=body.source_scopes.len() {
+        let data = &body.source_scopes[scope];
+        let inlined_in =
+            if data.inlined.is_some() { Some(scope) } else { data.inlined_parent_scope };
+        let Some(s) = inlined_in else { break };
+        let d = &body.source_scopes[s];
+        let (Some((_, call_span)), Some(parent)) = (d.inlined, d.parent_scope) else {
+            return (true, true);
+        };
+        span = call_span;
+        scope = parent;
+    }
+    let Some((file, lo, hi)) = source_range(tcx, span) else { return (true, true) };
+    if !blocks.iter().any(|b| b.file == file) {
+        return (true, true);
+    }
+    let inside = |atomic_only: bool| {
+        blocks
+            .iter()
+            .any(|b| b.file == file && b.lo <= lo && hi <= b.hi && (!atomic_only || b.atomic))
+    };
+    (inside(false), inside(true))
+}
+
 fn is_fn_like(tcx: TyCtxt<'_>, def: DefId) -> bool {
     matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn | DefKind::Closure)
 }
@@ -325,6 +535,9 @@ fn reliance_of<'tcx>(
     def: DefId,
 ) -> Option<Reliance> {
     let f = facts_of(tcx, verus_items, table, def)?;
+    // (a function of another crate counts also if its crate did not run every check: its blocks and
+    // specifications are relied on here, and its own crate did not check them, so its instances
+    // are checked where this crate lists them)
     if !f.verified_exec() {
         return None;
     }
@@ -788,6 +1001,9 @@ struct Cx<'a, 'tcx> {
     /// condition of a `no_unwind when` claim of this one at the call, so the claim counts as
     /// unconditional for it (and only for it; its verdict is not kept for other uses)
     when_checked: Option<Instance<'tcx>>,
+    /// the trait methods that code which relies on no unwinding calls through a `dyn` value
+    /// (second: in an atomic context), where this crate looks at them
+    virtual_relied: HashSet<(DefId, bool)>,
 }
 
 /// What a followed function does: the problem in its own code, and the instances it calls
@@ -819,11 +1035,16 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                         // whatever the impl does, running it is a step of its own
                         out.push(GlueProblem::Atomic(dty));
                     } else if !drop_fn.is_local() {
-                        // (impls of other crates, std's and a dependency's, are trusted, except
+                        // (an impl of a crate that Verus built and does not know: it may unwind;
+                        // impls of other crates, std's and a dependency's, are trusted, except
                         // that the code of a std impl is followed where its type arguments hold
                         // a type of the user: it may call the user's methods, as `BufWriter`
                         // calls `write`)
-                        if in_std(tcx, drop_fn)
+                        if path_of(tcx, self.verus_items, drop_fn)
+                            .is_some_and(|p| self.table.is_unverified_drop(&p))
+                        {
+                            out.push(GlueProblem::Unverified(dty));
+                        } else if in_std(tcx, drop_fn)
                             && matches!(dty.kind(), TyKind::Adt(_, args)
                                 if args.types().any(|t| holds_user_type(tcx, t)))
                         {
@@ -834,6 +1055,29 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                                 drop_fn,
                                 args,
                             ) {
+                                Ok(Some(i)) => self.glue_followed.push(i),
+                                _ => out.push(GlueProblem::Unknown(dty, atomic)),
+                            }
+                        } else if let Some(f) = facts_of(tcx, self.verus_items, self.table, drop_fn)
+                            .filter(|f| f.verified_exec())
+                        {
+                            // (a verified impl of another crate: if that crate ran every check,
+                            // its code is checked in the instance that this crate lists, which
+                            // this drop relies on. If not, nobody checked its code: it is
+                            // followed like any function of such a crate, where verified code
+                            // relies on it)
+                            let verified = is_verified(drop_fn, f);
+                            let TyKind::Adt(_, args) = dty.kind() else {
+                                out.push(GlueProblem::Unknown(dty, atomic));
+                                continue;
+                            };
+                            match Instance::try_resolve(
+                                tcx,
+                                TypingEnv::fully_monomorphized(),
+                                drop_fn,
+                                args,
+                            ) {
+                                Ok(Some(i)) if verified => self.glue_reached.push(i),
                                 Ok(Some(i)) => self.glue_followed.push(i),
                                 _ => out.push(GlueProblem::Unknown(dty, atomic)),
                             }
@@ -868,13 +1112,20 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
     fn glue_problems_deep(&mut self, ty: Ty<'tcx>, atomic: bool) -> Vec<GlueProblem<'tcx>> {
         let mut out = self.glue_problems(ty, atomic);
         for i in std::mem::take(&mut self.glue_followed) {
-            self.in_drop = true;
-            std::mem::swap(&mut self.clean, &mut self.clean_drop);
-            std::mem::swap(&mut self.bad, &mut self.bad_drop);
+            // (the code of a std impl is read in the mode for std `Drop` code; that of an
+            // impl of another crate, like any function of that crate)
+            let std_impl = in_std(self.tcx, i.def_id());
+            if std_impl {
+                self.in_drop = true;
+                std::mem::swap(&mut self.clean, &mut self.clean_drop);
+                std::mem::swap(&mut self.bad, &mut self.bad_drop);
+            }
             let r = self.follow(i, atomic);
-            std::mem::swap(&mut self.clean, &mut self.clean_drop);
-            std::mem::swap(&mut self.bad, &mut self.bad_drop);
-            self.in_drop = false;
+            if std_impl {
+                std::mem::swap(&mut self.clean, &mut self.clean_drop);
+                std::mem::swap(&mut self.bad, &mut self.bad_drop);
+                self.in_drop = false;
+            }
             match r {
                 Ok(reached) => self.glue_reached.extend(reached),
                 Err((what, chain)) => out.push(GlueProblem::Std(ty, what, chain)),
@@ -1074,7 +1325,7 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                             // ghost code does not run
                             return none;
                         }
-                        if f.verified_exec() {
+                        if is_verified(def, f) {
                             // a verified function is an instance of its own
                             return Scan { verified: true, ..Scan::default() };
                         }
@@ -1179,6 +1430,38 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                 if tr.is_some_and(|t| tcx.fn_trait_kind_from_def_id(t).is_some()) {
                     return problem("a call of a closure through a `dyn Fn*` object".to_string());
                 }
+                self.virtual_relied.insert((m, atomic));
+                // The `dyn` value may have been made in a crate that this crate imports: that
+                // crate's drop check says which of its vtable methods a call may not rely on
+                let dynf = self.table.dyn_facts();
+                if !dynf.complete {
+                    return problem(
+                        "calls a method through a `dyn` value, which an imported crate may have made; the drop check did not run on that crate (or on a crate that it imported), so its vtables are not known"
+                            .to_string(),
+                    );
+                }
+                match path_of(tcx, self.verus_items, m) {
+                    Some(k) => {
+                        if let Some(p) = dynf
+                            .problems
+                            .iter()
+                            .find(|p| p.trait_method == k && (atomic || !p.atomic_only))
+                        {
+                            return problem(format!(
+                                "calls `{}` through a `dyn` value, which an imported crate may have made, and the method `{}` of a vtable of that crate is not safe here ({})",
+                                tcx.def_path_str(m),
+                                p.instance,
+                                p.problem
+                            ));
+                        }
+                    }
+                    None => {
+                        return problem(format!(
+                            "calls `{}` through a `dyn` value, which an imported crate may have made, and the method has no path that the imported crates' facts can name",
+                            tcx.def_path_str(m)
+                        ));
+                    }
+                }
                 Scan {
                     calls: self.impls_of.get(&m).cloned().unwrap_or_default(),
                     ..Scan::default()
@@ -1276,6 +1559,36 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
         }
         direct.retain(|i| !indirect.contains(i));
         Scan { calls, direct, ..Scan::default() }
+    }
+
+    /// `follow` for an impl method that a call through a `dyn` value of another crate may reach
+    /// (an entry of `relied`, or an impl method whose problem is exported). In one crate the
+    /// impl method is a callee of the code that makes the `dyn` call (the root is that code),
+    /// where a verified function must be `no_unwind` (atomic) itself, as nothing checks it
+    /// against the place that relies on it; the same holds for it here.
+    fn follow_impl(
+        &mut self,
+        root: Instance<'tcx>,
+        atomic: bool,
+    ) -> Result<Vec<Instance<'tcx>>, (String, Vec<String>)> {
+        let tcx = self.tcx;
+        let def = root.def_id();
+        if matches!(root.def, InstanceKind::Item(_))
+            && !tcx.is_closure_like(def)
+            && facts_of(tcx, self.verus_items, self.table, def)
+                .is_some_and(|f| f.exec && is_verified(def, f))
+        {
+            let r = reliance_of(tcx, self.verus_items, self.table, def).unwrap_or_default();
+            if !(if atomic { r.atomic } else { r.no_unwind }) {
+                let what = if atomic {
+                    "calls a verified function that is not atomic".to_string()
+                } else {
+                    "calls a verified function that may unwind".to_string()
+                };
+                return Err((what, vec![format!("{root}")]));
+            }
+        }
+        self.follow(root, atomic)
     }
 
     /// Whether the claim of `inst` is `no_unwind when e`
@@ -1435,9 +1748,29 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
     }
 }
 
+/// The functions that a body names: the `FnDef` types of its operands
+struct FnNames<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    found: Vec<(DefId, rustc_middle::ty::GenericArgsRef<'tcx>, Span)>,
+}
+
+impl<'a, 'tcx> Visitor<'tcx> for FnNames<'a, 'tcx> {
+    fn visit_operand(&mut self, op: &Operand<'tcx>, loc: rustc_middle::mir::Location) {
+        if self.body[loc.block].is_cleanup {
+            return;
+        }
+        if let TyKind::FnDef(d, args) = op.ty(self.body, self.tcx).kind() {
+            self.found.push((*d, args.skip_binder(), self.body.source_info(loc).span));
+        }
+    }
+}
+
 pub(crate) struct CheckResult {
     pub findings: Vec<DropFinding>,
     pub summary: String,
+    /// what importing crates need to know about calls through `dyn` values
+    pub dyn_facts: DynFacts,
 }
 
 pub(crate) fn check_drops<'tcx>(
@@ -1447,6 +1780,7 @@ pub(crate) fn check_drops<'tcx>(
     table: &FunFactsTable,
     verus_items: &VerusItems,
     verbose: bool,
+    mode: DropCheckMode,
 ) -> CheckResult {
     let mut cx = Cx {
         tcx,
@@ -1465,6 +1799,7 @@ pub(crate) fn check_drops<'tcx>(
         bad_drop: HashMap::new(),
         followed: 0,
         when_checked: None,
+        virtual_relied: HashSet::new(),
     };
     let mut instances: Vec<Instance<'tcx>> = mono.instances.clone();
     // (inlined callees of the extra roots whose instance cannot be formed: verified ones fail)
@@ -1533,7 +1868,7 @@ pub(crate) fn check_drops<'tcx>(
                                 }
                                 Err(_) => {
                                     if facts_of(tcx, verus_items, table, callee.def_id())
-                                        .is_some_and(|f| f.verified_exec())
+                                        .is_some_and(|f| is_verified(callee.def_id(), f))
                                     {
                                         findings_extra_unresolved.push((
                                             inst,
@@ -1558,6 +1893,86 @@ pub(crate) fn check_drops<'tcx>(
                     if listed.insert(c) {
                         work.push(c);
                     }
+                }
+            }
+        }
+        // A function of another crate that this crate's code reaches is not always an item here:
+        // rustc's collector leaves a non-generic function, and an instance that the other crate
+        // made, to that crate. If that crate did not run every check (it was built with
+        // `--no-check-drops`, `--no-lifetime` or `--no-verify`), nobody checked its reliance
+        // points, so such a function (or instance) that has some and that code of this crate
+        // reaches (by a call or by making its closure) is a root here too, checked from its
+        // exported MIR and block spans. The MIR of each item of the list, and of each root added
+        // here, is read for calls, to any depth.
+        let mut queue: Vec<Instance<'tcx>> = instances.clone();
+        let mut walked: HashSet<Instance<'tcx>> = queue.iter().copied().collect();
+        while let Some(inst) = queue.pop() {
+            let InstanceKind::Item(def) = inst.def else { continue };
+            if !is_fn_like(tcx, def) {
+                continue;
+            }
+            let Ok(body) = crate::mono_items::instance_mir(tcx, inst) else { continue };
+            let Ok(body) = inst.try_instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                env,
+                EarlyBinder::bind(tcx, body.clone()),
+            ) else {
+                continue;
+            };
+            let mut found: Vec<(Instance<'tcx>, Span)> = vec![];
+            for data in body.basic_blocks.iter() {
+                if data.is_cleanup {
+                    continue;
+                }
+                for stmt in data.statements.iter() {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        if let Rvalue::Aggregate(kind, _) = &assign.1 {
+                            if let rustc_middle::mir::AggregateKind::Closure(d, args) = **kind {
+                                use rustc_middle::ty::TypeVisitableExt;
+                                if !d.is_local() && !args.has_param() {
+                                    found.push((
+                                        Instance::new_raw(d, tcx.erase_and_anonymize_regions(args)),
+                                        stmt.source_info.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // (the functions that the code names, as a callee, an argument or a function pointer)
+            let mut names = FnNames { tcx, body: &body, found: vec![] };
+            names.visit_body(&body);
+            for (d, args, span) in names.found {
+                if d.is_local() || !matches!(tcx.def_kind(d), DefKind::Fn | DefKind::AssocFn) {
+                    continue;
+                }
+                let args = tcx.erase_and_anonymize_regions(args);
+                if let Ok(Some(c)) = Instance::try_resolve(tcx, env, d, args) {
+                    if matches!(c.def, InstanceKind::Item(c) if !c.is_local()) {
+                        found.push((c, span));
+                    }
+                }
+            }
+            for (c, span) in found {
+                let unchecked = facts_of(tcx, verus_items, table, c.def_id())
+                    .is_some_and(|f| f.verified_exec() && !is_verified(c.def_id(), f));
+                if !unchecked {
+                    continue;
+                }
+                // (a function without reliance points of its own is read for its calls)
+                let relies =
+                    reliance_of(tcx, verus_items, table, c.def_id()).is_some_and(|r| r.any());
+                if relies {
+                    extra_users.entry(c).or_default().push((inst, span));
+                    if listed.insert(c) {
+                        instances.push(c);
+                        queue.push(c);
+                        walked.insert(c);
+                    }
+                }
+                if walked.insert(c) {
+                    queue.push(c);
                 }
             }
         }
@@ -1627,13 +2042,15 @@ pub(crate) fn check_drops<'tcx>(
                             "the MIR of this function is not available to check its drops (instance `{inst}`)"
                         ),
                         notes: note_of(&cx),
+                        function: format!("{inst}"),
+                        context: String::new(),
                     });
                     continue;
                 }
             },
             None => {
                 // (the compiled MIR of another crate's function has no invariant block markers:
-                // its whole body counts as inside a block)
+                // the spans that its crate exported say which terminators are inside a block)
                 if !rel.any() {
                     continue;
                 }
@@ -1649,6 +2066,8 @@ pub(crate) fn check_drops<'tcx>(
                                 r.describe()
                             ),
                             notes: vec![],
+                            function: format!("{inst}"),
+                            context: String::new(),
                         });
                         continue;
                     }
@@ -1663,53 +2082,92 @@ pub(crate) fn check_drops<'tcx>(
         nchecked += 1;
         let open = if whole_body { None } else { open_invariants(tcx, &body, verus_items) };
         let (no_unwind, atomic) = (rel.no_unwind, rel.atomic);
+        // the spans of the invariant blocks of a function of another crate (`None`: not known,
+        // the whole body counts as inside a block)
+        let blocks: Option<Vec<InvariantBlock>> = if whole_body && rel.block {
+            facts_of(tcx, verus_items, table, def).and_then(|f| f.invariant_blocks.clone())
+        } else {
+            None
+        };
         for (bb, data) in body.basic_blocks.iter_enumerated() {
             if data.is_cleanup {
                 continue;
             }
-            let (in_block, in_atomic_block) = if whole_body {
-                (rel.block, rel.block)
-            } else {
-                match &open {
-                    Some(m) => match m.get(&bb) {
-                        Some(o) => (!o.is_empty(), o.contains(&true)),
-                        None => continue, // unreachable
-                    },
-                    // (the markers do not nest: assume the worst)
-                    None => (true, true),
+            // (inside a block, inside an atomic block) at a place of this basic block
+            let place = |info: SourceInfo| -> Option<(bool, bool)> {
+                if whole_body {
+                    Some(if !rel.block {
+                        (false, false)
+                    } else if let Some(b) = &blocks {
+                        block_context(tcx, &body, info, b)
+                    } else {
+                        (true, true)
+                    })
+                } else {
+                    match &open {
+                        Some(m) => match m.get(&bb) {
+                            Some(o) => Some((!o.is_empty(), o.contains(&true))),
+                            None => None, // unreachable
+                        },
+                        // (the markers do not nest: assume the worst)
+                        None => Some((true, true)),
+                    }
                 }
             };
             let invariant_call = inv_calls.contains(&bb);
-            // (whether the need comes only from the instance's own specification)
-            let cond =
-                if (generic || !def.is_local()) && !in_block && !in_atomic_block && !invariant_call
+            // what the reliance at a place is: whether the need comes only from the instance's
+            // own specification (`cond`), whether it needs an atomic step and no unwinding, and
+            // what to call it; `None` if nothing is relied on there
+            let reliance_at = |info: SourceInfo| -> Option<(
+                Option<Instance<'tcx>>,
+                bool,
+                bool,
+                &'static str,
+                bool,
+            )> {
+                let (in_block, in_atomic_block) = place(info)?;
+                let cond = if (generic || !def.is_local())
+                    && !in_block
+                    && !in_atomic_block
+                    && !invariant_call
                 {
                     Some(inst)
                 } else {
                     None
                 };
-            let need_atomic = atomic || in_atomic_block;
-            let need_no_unwind = no_unwind || in_block || invariant_call;
-            if !need_no_unwind && !need_atomic {
-                continue;
-            }
-            let context = if atomic {
-                "an atomic function"
-            } else if in_atomic_block {
-                "an atomic invariant block"
-            } else if in_block {
-                "an invariant block"
-            } else if no_unwind {
-                "a `no_unwind` function"
-            } else {
-                "a call that takes a mutable reference to a field of a type with a type invariant"
+                let need_atomic = atomic || in_atomic_block;
+                let need_no_unwind = no_unwind || in_block || invariant_call;
+                if !need_no_unwind && !need_atomic {
+                    return None;
+                }
+                let context = if atomic {
+                    "an atomic function"
+                } else if in_atomic_block {
+                    "an atomic invariant block"
+                } else if in_block {
+                    "an invariant block"
+                } else if no_unwind {
+                    "a `no_unwind` function"
+                } else {
+                    "a call that takes a mutable reference to a field of a type with a type invariant"
+                };
+                Some((cond, need_atomic, need_no_unwind, context, in_block))
             };
             let term = data.terminator();
             let inst_note =
                 if !generic { String::new() } else { format!(" (in the instance `{inst}`)") };
-            let span = term.source_info.span;
-            let mut report = |cx: &Cx<'_, 'tcx>, span: Span, msg: String| {
-                let f = DropFinding { span, msg, notes: note_of(cx) };
+            let mut report = |cx: &Cx<'_, 'tcx>,
+                              cond: Option<Instance<'tcx>>,
+                              context: &str,
+                              span: Span,
+                              msg: String| {
+                let f = DropFinding {
+                    span,
+                    msg,
+                    notes: note_of(cx),
+                    function: format!("{inst}"),
+                    context: context.to_string(),
+                };
                 match cond {
                     None => findings.push(f),
                     Some(i) => conditional.entry(i).or_default().push(f),
@@ -1728,6 +2186,9 @@ pub(crate) fn check_drops<'tcx>(
                 if !is_atomically_body(tcx, verus_items, c) {
                     continue;
                 }
+                let Some((cond, need_atomic, _, context, _)) = reliance_at(stmt.source_info) else {
+                    continue;
+                };
                 for op in ops.iter() {
                     if let Operand::Move(_) = op {
                         let ty = op.ty(&body, tcx);
@@ -1735,6 +2196,8 @@ pub(crate) fn check_drops<'tcx>(
                         for m in cx.glue_problems_deep(ty, need_atomic) {
                             report(
                                 &cx,
+                                cond,
+                                context,
                                 sp,
                                 format!(
                                     "{} (the value is moved into the body of an `atomically` block, which is erased: the compiled program drops it at the end of its scope){inst_note}",
@@ -1748,11 +2211,23 @@ pub(crate) fn check_drops<'tcx>(
                     }
                 }
             }
+            let Some((cond, need_atomic, _need_no_unwind, context, in_block)) =
+                reliance_at(term.source_info)
+            else {
+                continue;
+            };
+            let span = term.source_info.span;
             match &term.kind {
                 TerminatorKind::Drop { place, .. } if in_block || no_unwind || atomic => {
                     let ty = place.ty(&body, tcx).ty;
                     for m in cx.glue_problems_deep(ty, need_atomic) {
-                        report(&cx, span, format!("{}{inst_note}", m.direct(context)));
+                        report(
+                            &cx,
+                            cond,
+                            context,
+                            span,
+                            format!("{}{inst_note}", m.direct(context)),
+                        );
                     }
                     for r in std::mem::take(&mut cx.glue_reached) {
                         marks.push((cond, r, span));
@@ -1784,6 +2259,8 @@ pub(crate) fn check_drops<'tcx>(
                                 };
                                 report(
                                     &cx,
+                                    cond,
+                                    context,
                                     span,
                                     format!(
                                         "this calls `{}`, which {what}{via}, in {context}{inst_note}",
@@ -1792,12 +2269,205 @@ pub(crate) fn check_drops<'tcx>(
                                 );
                             }
                         },
-                        Err(e) => {
-                            report(&cx, span, format!("{e}, in {context}{inst_note}: not followed"))
-                        }
+                        Err(e) => report(
+                            &cx,
+                            cond,
+                            context,
+                            span,
+                            format!("{e}, in {context}{inst_note}: not followed"),
+                        ),
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    // Code of an imported crate calls trait methods through `dyn` values where Verus relies on no
+    // unwinding (or on atomicity): the `dyn` values may have been made here, so every impl method
+    // of such a trait method that this crate lists is relied on there. (The crates that this
+    // crate imports have checked the vtables that they made themselves, `dyn_facts` below.)
+    {
+        let imported = table.dyn_facts().relied.clone();
+        if !imported.is_empty() {
+            let mut by_path: HashMap<Path, Vec<DefId>> = HashMap::new();
+            for m in cx.impls_of.keys() {
+                if tcx.trait_of_assoc(*m).is_some() {
+                    if let Some(k) = path_of(tcx, verus_items, *m) {
+                        by_path.entry(k).or_default().push(*m);
+                    }
+                }
+            }
+            for (k, atomic) in imported {
+                let mut ms = by_path.get(&k).cloned().unwrap_or_default();
+                ms.sort_by_cached_key(|m| tcx.def_path_hash(*m));
+                for m in ms {
+                    for i in cx.impls_of[&m].clone() {
+                        let span = cx
+                            .mono
+                            .users_of(i)
+                            .first()
+                            .map(|u| u.span)
+                            .or_else(|| extra_users.get(&i).and_then(|u| u.first()).map(|u| u.1))
+                            .unwrap_or(tcx.def_span(i.def_id()));
+                        match cx.follow_impl(i, atomic) {
+                            Ok(reached) => {
+                                for r in reached {
+                                    marks.push((None, r, span));
+                                }
+                            }
+                            Err((what, chain)) => {
+                                let via = if chain.len() > 1 {
+                                    format!(" (`{}`)", chain.join("` calls `"))
+                                } else {
+                                    String::new()
+                                };
+                                findings.push(DropFinding {
+                                    span,
+                                    msg: format!(
+                                        "the method `{i}` may be called through a `dyn` value by an imported crate, where Verus relies on {}; it {what}{via}",
+                                        if atomic { "atomicity" } else { "no unwinding" }
+                                    ),
+                                    notes: vec![],
+                                    function: format!("{i}"),
+                                    context: String::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Crates that this crate imports may not import each other: one makes a vtable (in a function
+    // that is not generic) whose method breaks what Verus relies on, another calls that method
+    // through a `dyn` value at a reliance point, and neither has seen the other. Both lists are
+    // those of every crate that this crate imports, with the crates that they imported
+    // (`DynFacts` is passed on whole), so every such pair is visible here; one that was already
+    // compared in a crate that imports both parents cannot occur in a crate that was built.
+    // (a crate that records its findings leaves this to the crates that import it. They get the
+    // same lists, because its export has the facts of all the crates that it imported and its
+    // own `relied` and `problems`, computed here as in `Enforce`; `complete` is true only if it
+    // and all its imports ran the check, as in `Enforce`. Everything else that this block
+    // reports is a function of those lists, so an importer that runs the check reports it. The
+    // problems that imported crates recorded are passed on in the export)
+    if mode == DropCheckMode::Enforce {
+        let imported = table.dyn_facts();
+        let root = tcx.def_span(rustc_span::def_id::CRATE_DEF_ID);
+        // The problems that the imported crates recorded when they were built with
+        // `--no-check-drops`: each is an error here
+        for r in table.recorded() {
+            findings.push(DropFinding {
+                span: root,
+                msg: format!(
+                    "the crate `{}` was built with `--no-check-drops`, and its own drop check found a problem in `{}`: {} (at {})",
+                    r.krate, r.function, r.reason, r.location
+                ),
+                notes: vec![],
+                function: String::new(),
+                context: String::new(),
+            });
+        }
+        for (k, atomic) in imported.relied.iter() {
+            if let Some(p) = imported
+                .problems
+                .iter()
+                .find(|p| p.trait_method == *k && (*atomic || !p.atomic_only))
+            {
+                findings.push(DropFinding {
+                    span: root,
+                    msg: format!(
+                        "an imported crate calls the trait method `{}` through a `dyn` value where Verus relies on {}, and another imported crate has a vtable method for it that is not safe there: `{}` ({}); neither crate imports the other, so neither checked the pair",
+                        vir::ast_util::path_as_friendly_rust_name(k),
+                        if *atomic { "atomicity" } else { "no unwinding" },
+                        p.instance,
+                        p.problem
+                    ),
+                    notes: vec![],
+                    function: String::new(),
+                    context: String::new(),
+                });
+            } else if !imported.complete {
+                findings.push(DropFinding {
+                    span: root,
+                    msg: format!(
+                        "an imported crate calls the trait method `{}` through a `dyn` value where Verus relies on {}, and the drop check did not run on another crate that is imported (directly or not), whose vtables are therefore not known",
+                        vir::ast_util::path_as_friendly_rust_name(k),
+                        if *atomic { "atomicity" } else { "no unwinding" },
+                    ),
+                    notes: vec![],
+                    function: String::new(),
+                    context: String::new(),
+                });
+            }
+        }
+    }
+    let mut by_source: HashMap<Instance<'tcx>, Vec<(Instance<'tcx>, Span)>> = HashMap::new();
+    for (c, r, sp) in marks.iter() {
+        if let Some(c) = c {
+            by_source.entry(*c).or_default().push((*r, *sp));
+        }
+    }
+    // (the trait methods that a reliance point of this crate's code calls through `dyn`: taken
+    // before the impl methods below are followed only to find out what they would do)
+    let virtual_relied: Vec<(DefId, bool)> = cx.virtual_relied.iter().copied().collect();
+    // What a crate that imports this one needs to know about calls through `dyn` values: which
+    // impl methods in this crate's list would break what Verus relies on if a call through a
+    // `dyn` value in code of another crate reached them, and which trait methods this crate
+    // calls through `dyn` where Verus relies on no unwinding.
+    let mut dyn_facts = DynFacts { complete: true, problems: vec![], relied: vec![] };
+    {
+        let mut keys: Vec<DefId> =
+            cx.impls_of.keys().copied().filter(|m| tcx.trait_of_assoc(*m).is_some()).collect();
+        keys.sort_by_cached_key(|m| tcx.def_path_hash(*m));
+        for m in keys {
+            let Some(k) = path_of(tcx, verus_items, m) else {
+                dyn_facts.complete = false;
+                continue;
+            };
+            for i in cx.impls_of[&m].clone() {
+                for atomic in [false, true] {
+                    let problem = match cx.follow_impl(i, atomic) {
+                        Ok(reached) => {
+                            // the findings that relying on the instances would give
+                            let mut seen = HashSet::new();
+                            let mut work = reached;
+                            let mut found = None;
+                            while let Some(r) = work.pop() {
+                                if !seen.insert(r) {
+                                    continue;
+                                }
+                                if let Some(f) = conditional.get(&r).and_then(|v| v.first()) {
+                                    found = Some(f.msg.clone());
+                                    break;
+                                }
+                                work.extend(by_source.get(&r).into_iter().flatten().map(|x| x.0));
+                            }
+                            found
+                        }
+                        Err((what, chain)) => Some(if chain.len() > 1 {
+                            format!("{what} (`{}`)", chain.join("` calls `"))
+                        } else {
+                            what
+                        }),
+                    };
+                    if let Some(p) = problem {
+                        dyn_facts.problems.push(VtableProblem {
+                            trait_method: k.clone(),
+                            instance: format!("{i}"),
+                            problem: p,
+                            atomic_only: atomic,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        let mut relied = virtual_relied;
+        relied.sort_by_cached_key(|(m, a)| (tcx.def_path_hash(*m), *a));
+        for (m, a) in relied {
+            match path_of(tcx, verus_items, m) {
+                Some(k) => dyn_facts.relied.push((k, a)),
+                None => dyn_facts.complete = false,
             }
         }
     }
@@ -1806,12 +2476,6 @@ pub(crate) fn check_drops<'tcx>(
         let mut relied: HashMap<Instance<'tcx>, Span> = HashMap::new();
         let mut work: Vec<(Instance<'tcx>, Span)> =
             marks.iter().filter(|m| m.0.is_none()).map(|m| (m.1, m.2)).collect();
-        let mut by_source: HashMap<Instance<'tcx>, Vec<(Instance<'tcx>, Span)>> = HashMap::new();
-        for (c, r, sp) in marks.iter() {
-            if let Some(c) = c {
-                by_source.entry(*c).or_default().push((*r, *sp));
-            }
-        }
         while let Some((i, sp)) = work.pop() {
             if relied.contains_key(&i) {
                 continue;
@@ -1838,7 +2502,7 @@ pub(crate) fn check_drops<'tcx>(
     let incomplete = mono.is_incomplete();
     for &inst in mono.missing_mir.iter().filter(|_| incomplete) {
         let def = inst.def_id();
-        if facts_of(tcx, verus_items, table, def).is_some_and(|f| f.verified_exec()) {
+        if facts_of(tcx, verus_items, table, def).is_some_and(|f| is_verified(def, f)) {
             let span = mono.users_of(inst).first().map(|u| u.span);
             findings.push(DropFinding {
                 span: span.unwrap_or(tcx.def_span(def)),
@@ -1847,11 +2511,13 @@ pub(crate) fn check_drops<'tcx>(
                     tcx.def_path_str(def)
                 ),
                 notes: vec![],
+                function: format!("{inst}"),
+                context: String::new(),
             });
         }
     }
     for u in mono.unresolved_inlined.iter() {
-        if facts_of(tcx, verus_items, table, u.callee).is_some_and(|f| f.verified_exec()) {
+        if facts_of(tcx, verus_items, table, u.callee).is_some_and(|f| is_verified(u.callee, f)) {
             findings.push(DropFinding {
                 span: u.span,
                 msg: format!(
@@ -1860,6 +2526,8 @@ pub(crate) fn check_drops<'tcx>(
                     u.host
                 ),
                 notes: vec![],
+                function: u.host.to_string(),
+                context: String::new(),
             });
         }
     }
@@ -1871,7 +2539,30 @@ pub(crate) fn check_drops<'tcx>(
                 tcx.def_path_str(callee)
             ),
             notes: vec![],
+            function: format!("{host}"),
+            context: String::new(),
         });
+    }
+    // A problem that a crate recorded is reported once: where this crate's own check reaches the
+    // same one (the same place, instance, context and message, up to the crate's name in paths),
+    // only the recorded error is kept. Anything that differs in one of these stays.
+    {
+        let sm = tcx.sess.source_map();
+        let recorded = table.recorded();
+        if !recorded.is_empty() {
+            findings.retain(|f| {
+                if f.function.is_empty() {
+                    return true;
+                }
+                let loc = sm.span_to_diagnostic_string(f.span);
+                !recorded.iter().any(|r| {
+                    r.location == loc
+                        && r.context == f.context
+                        && r.function == without_crate_prefix(&f.function, &r.krate)
+                        && r.reason.starts_with(&without_crate_prefix(&f.msg, &r.krate))
+                })
+            });
+        }
     }
     // the same finding for several instances that share a span: once each
     let mut seen = HashSet::new();
@@ -1890,6 +2581,23 @@ pub(crate) fn check_drops<'tcx>(
         if !t.is_empty() {
             summary += &format!("note: --check-drops trusts the Drop impls of: {}\n", t.join(", "));
         }
+        for p in dyn_facts.problems.iter() {
+            summary += &format!(
+                "note: --check-drops: the vtable method `{}` of `{}` is not safe where Verus relies on {}: {}\n",
+                p.instance,
+                vir::ast_util::path_as_friendly_rust_name(&p.trait_method),
+                if p.atomic_only { "atomicity" } else { "no unwinding" },
+                p.problem
+            );
+        }
+        summary += &format!(
+            "note: --check-drops: calls through `dyn` values: {} trait methods relied on here (imported crates: {}), {} impl methods with a problem here (imported crates: {}), imported facts complete: {}\n",
+            dyn_facts.relied.len(),
+            table.dyn_facts().relied.len(),
+            dyn_facts.problems.len(),
+            table.dyn_facts().problems.len(),
+            table.dyn_facts().complete
+        );
     }
-    CheckResult { findings, summary }
+    CheckResult { findings, summary, dyn_facts }
 }

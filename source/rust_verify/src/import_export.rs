@@ -130,3 +130,60 @@ pub(crate) fn export_crate(
     }
     Ok(())
 }
+
+/// Adds what the drop check of the crate found to the export that was written before the check ran
+/// (the check needs the crate's VIR and runs after the export): what it found about calls through
+/// `dyn` values (`own`, with whether the imports' facts are complete; added to what the export has
+/// from the imported crates, and complete if the imports' facts are) and the problems that a
+/// crate built with `--no-check-drops` records (`recorded`).
+pub(crate) fn add_check_results(
+    file_path: &std::path::Path,
+    own: Option<(crate::fun_facts::DynFacts, bool)>,
+    recorded: Vec<crate::fun_facts::RecordedFinding>,
+) -> Result<(), VirErr> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(file_path).map_err(|err| {
+        io_vir_err(format!("could not open exported library file `{:?}`", file_path), err)
+    })?);
+    let mut c: CrateWithMetadata =
+        bincode_next::serde::decode_from_std_read(&mut file, bincode_next::config::legacy())
+            .map_err(|_| {
+                crate::util::error(format!(
+                    "failed to read back exported library file `{:?}`",
+                    file_path
+                ))
+            })?;
+    drop(file);
+    if let Some((own, imports_complete)) = own {
+        let d = &mut c.fun_facts.dyn_facts;
+        d.complete = imports_complete && own.complete;
+        for p in own.problems {
+            if !d.problems.contains(&p) {
+                d.problems.push(p);
+            }
+        }
+        for r in own.relied {
+            if !d.relied.contains(&r) {
+                d.relied.push(r);
+            }
+        }
+    }
+    for r in recorded {
+        if !c.fun_facts.recorded.contains(&r) {
+            c.fun_facts.recorded.push(r);
+        }
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(file_path).map_err(|err| {
+        io_vir_err(format!("could not create exported library file `{:?}`", file_path), err)
+    })?);
+    bincode_next::serde::encode_into_std_write(&c, &mut file, bincode_next::config::legacy())
+        .map_err(|err| {
+            crate::util::error(format!(
+                "could not write exported library file `{:?}`: {}",
+                file_path, err
+            ))
+        })?;
+    std::io::Write::flush(&mut file).map_err(|err| {
+        io_vir_err(format!("could not write exported library file `{:?}`", file_path), err)
+    })?;
+    Ok(())
+}
