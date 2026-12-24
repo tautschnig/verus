@@ -3012,12 +3012,15 @@ impl Verifier {
     /// for `--log mono-items`, and for every check that runs on the instances. Lifetime
     /// checking has to be on: without it the MIR is not the MIR of the lifetime checks.
     pub(crate) fn needs_mono_items(&self) -> bool {
-        !self.args.no_lifetime && self.args.log_args.log_mono_items
+        !self.args.no_lifetime && (self.args.log_args.log_mono_items || self.args.check_drops)
     }
 
-    fn maybe_log_mono_items<'tcx>(&mut self, tcx: TyCtxt<'tcx>) -> Result<(), VirErr> {
+    fn maybe_log_mono_items<'tcx>(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        items: &crate::mono_items::MonoItems<'tcx>,
+    ) -> Result<(), VirErr> {
         if self.args.log_args.log_mono_items {
-            let items = crate::mono_items::MonoItems::collect(tcx);
             let verus_items = self.verus_items.clone().expect("verus_items");
             let table = self.fun_facts.clone().expect("fun_facts");
             let describe = |inst: rustc_middle::ty::Instance<'_>| {
@@ -3430,39 +3433,78 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
             return rustc_driver::Compilation::Stop;
         }
 
-        if self.verifier.args.check_drops && !self.verifier.args.no_lifetime {
-            // after borrowck, which drop elaboration needs
-            let crate_items = self.verifier.crate_items.as_ref().unwrap().clone();
-            let verus_items = self.verifier.verus_items.clone().expect("verus_items");
-            let findings = crate::mir_drops::check_drops(
-                tcx,
-                self.verifier.vir_crate.as_ref().expect("vir_crate should be initialized"),
-                &crate_items,
-                &verus_items,
-                |d| {
-                    crate::rust_to_vir_path::def_id_to_vir_path(
-                        tcx,
-                        &verus_items,
-                        d,
-                        None::<&mut HashMap<vir::ast::Path, rustc_span::def_id::DefId>>,
-                    )
-                },
-                std::env::var("VERUS_CHECK_DROPS_VERBOSE").is_ok(),
-            );
-            if !findings.is_empty() {
-                let reporter = Reporter::new(&spans, compiler);
-                for f in findings {
-                    let msg = vir::messages::error(&spans.to_air_span(f.span), f.msg);
-                    reporter.report_as(&msg.to_any(), MessageLevel::Error);
-                }
-                self.verifier.encountered_vir_error = true;
-                return rustc_driver::Compilation::Stop;
-            }
-        }
-
         if self.verifier.needs_mono_items() {
-            // (last: the collector takes the MIR of the crate)
-            if let Err(err) = self.verifier.maybe_log_mono_items(tcx) {
+            let verus_items = self.verifier.verus_items.clone().expect("verus_items");
+            let table = self.verifier.fun_facts.clone().expect("fun_facts");
+            let check = self.verifier.args.check_drops;
+            // after borrowck, which drop elaboration needs, and before the collector, which takes
+            // the MIR of the crate
+            let copies = if check {
+                let krate =
+                    self.verifier.vir_crate.as_ref().expect("vir_crate should be initialized");
+                let others = crate::query::get_global_query(tcx)
+                    .and_then(|q| q.get_other_vir_crates().ok())
+                    .unwrap_or_default();
+                let inv_types = crate::mir_drops::datatypes_with_invariant(krate, &others);
+                let copies = crate::mir_drops::copy_bodies(tcx, &verus_items, &table, &inv_types);
+                Some(copies)
+            } else {
+                None
+            };
+            // the check of the body of each function (it reads MIR that the collector takes): its
+            // findings are reported after those of the check on the instances
+            let body_findings = if check {
+                crate::mir_drops_body::check_drops_body(
+                    tcx,
+                    self.verifier.vir_crate.as_ref().expect("vir_crate should be initialized"),
+                    &verus_items,
+                    |d| {
+                        crate::rust_to_vir_path::def_id_to_vir_path(
+                            tcx,
+                            &verus_items,
+                            d,
+                            None::<&mut HashMap<vir::ast::Path, rustc_span::def_id::DefId>>,
+                        )
+                    },
+                    false,
+                )
+            } else {
+                vec![]
+            };
+            let items = crate::mono_items::MonoItems::collect(tcx);
+            if let Some(copies) = &copies {
+                let result = crate::mir_drops::check_drops(
+                    tcx,
+                    &items,
+                    copies,
+                    &table,
+                    &verus_items,
+                    std::env::var("VERUS_CHECK_DROPS_VERBOSE").is_ok(),
+                );
+                eprint!("{}", result.summary);
+                if !result.findings.is_empty() {
+                    let reporter = Reporter::new(&spans, compiler);
+                    for f in result.findings {
+                        let mut msg = vir::messages::error(&spans.to_air_span(f.span), f.msg);
+                        for (span, note) in f.notes {
+                            msg = msg.secondary_label(&spans.to_air_span(span), note);
+                        }
+                        reporter.report_as(&msg.to_any(), MessageLevel::Error);
+                    }
+                    self.verifier.encountered_vir_error = true;
+                    return rustc_driver::Compilation::Stop;
+                }
+                if !body_findings.is_empty() {
+                    let reporter = Reporter::new(&spans, compiler);
+                    for f in body_findings {
+                        let msg = vir::messages::error(&spans.to_air_span(f.span), f.msg);
+                        reporter.report_as(&msg.to_any(), MessageLevel::Error);
+                    }
+                    self.verifier.encountered_vir_error = true;
+                    return rustc_driver::Compilation::Stop;
+                }
+            }
+            if let Err(err) = self.verifier.maybe_log_mono_items(tcx, &items) {
                 let reporter = Reporter::new(&spans, compiler);
                 reporter.report_as(&err.to_any(), MessageLevel::Error);
                 self.verifier.encountered_vir_error = true;

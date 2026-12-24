@@ -52,6 +52,7 @@ mod fun_facts;
 mod hir_hide_reveal_rewrite;
 mod import_export;
 mod mir_drops;
+mod mir_drops_body;
 mod mono_items;
 mod no_cheating;
 mod observers;
